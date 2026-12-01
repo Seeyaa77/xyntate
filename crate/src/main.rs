@@ -203,6 +203,8 @@ struct App {
     hop: Mutex<HopState>,
     warp_job: Mutex<HopState>,
     egress: Mutex<String>,
+    /// Full cdn-cgi/trace reply for the current exit: block, country, colo, warp flag.
+    trace: Mutex<Value>,
     warp: Mutex<String>,
     dirty: AtomicBool,
     state_path: String,
@@ -569,18 +571,51 @@ async fn warp_cli(app: &App, args: &[&str]) -> String {
     }
 }
 
+/// The free limit is counted per /64, so the exit is more than its address: keep the whole
+/// trace reply (block, country, colo, warp flag) for the window.
 async fn egress_ip(app: &App) -> String {
-    let req = app.http.get(&app.cfg.egress_url).timeout(Duration::from_secs(8));
-    match req.send().await {
-        Ok(r) => {
-            let body = r.text().await.unwrap_or_default();
-            body.lines()
-                .find_map(|l| l.strip_prefix("ip="))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default()
+    let Ok(r) = app.http.get(&app.cfg.egress_url).timeout(Duration::from_secs(8)).send().await else {
+        return app.egress.lock().unwrap().clone();
+    };
+    let body = r.text().await.unwrap_or_default();
+    let mut ip = String::new();
+    let mut loc = String::new();
+    let mut colo = String::new();
+    let mut warp_flag = String::new();
+    for line in body.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        match k.trim() {
+            "ip" => ip = v.trim().to_string(),
+            "loc" => loc = v.trim().to_string(),
+            "colo" => colo = v.trim().to_string(),
+            "warp" => warp_flag = v.trim().to_string(),
+            _ => {}
         }
-        Err(_) => String::new(),
     }
+    if !ip.is_empty() {
+        *app.egress.lock().unwrap() = ip.clone();
+    }
+    *app.trace.lock().unwrap() = json!({
+        "ip": ip,
+        "block": block_key(&ip),
+        "loc": loc,
+        "colo": colo,
+        "warp": warp_flag,
+        "at": now(),
+    });
+    ip
+}
+
+/// This machine's lan address. connect() on a udp socket sends no packet; it only asks the
+/// routing table which source it would use.
+fn local_ip() -> String {
+    std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|s| {
+            s.connect("1.1.1.1:53")?;
+            s.local_addr()
+        })
+        .map(|a| a.ip().to_string())
+        .unwrap_or_default()
 }
 
 async fn refresh_warp(app: &App) {
@@ -793,6 +828,7 @@ async fn state(State(app): State<Arc<App>>) -> Response {
         "ip": ip, "requests": u.requests, "ok": u.ok, "limits": u.limits, "hops": u.hops,
         "prompt": u.prompt, "completion": u.completion, "first": u.first, "last": u.last,
         "sinceLimit": u.since_limit, "bestBurn": u.best_burn, "limitAt": u.limit_at, "limitModel": u.limit_model,
+        "block": block_key(ip), "burned": app.burned(ip),
     })).collect();
     let models: Vec<Value> = st.by_model.iter().map(|(m, u)| json!({
         "model": m, "requests": u.requests, "limits": u.limits, "prompt": u.prompt, "completion": u.completion,
@@ -801,6 +837,8 @@ async fn state(State(app): State<Arc<App>>) -> Response {
     Json(json!({
         "hop": hop,
         "egress": egress,
+        "trace": app.trace.lock().unwrap().clone(),
+        "localIp": local_ip(),
         "warp": warp,
         "pool": app.pool,
         "now": now(),
@@ -1123,6 +1161,7 @@ async fn serve() {
         hop: Mutex::new(HopState::default()),
         warp_job: Mutex::new(HopState::default()),
         egress: Mutex::new(String::new()),
+        trace: Mutex::new(Value::Null),
         warp: Mutex::new("unknown".into()),
         dirty: AtomicBool::new(false),
         state_path,
@@ -1231,6 +1270,7 @@ mod gui {
     enum Tab {
         Live,
         Usage,
+        Ip,
         Warp,
     }
 
@@ -1272,7 +1312,7 @@ mod gui {
             Box::new(move |cc| {
                 fonts(&cc.egui_ctx);
                 theme(&cc.egui_ctx);
-                Ok(Box::new(Win { shared, tx, tab: Tab::Live }) as Box<dyn eframe::App>)
+                Ok(Box::new(Win { shared, tx, tab: Tab::Live, copied: None }) as Box<dyn eframe::App>)
             }),
         );
     }
@@ -1540,6 +1580,7 @@ mod gui {
         shared: Arc<Mutex<Shared>>,
         tx: Sender<Cmd>,
         tab: Tab,
+        copied: Option<(String, f64)>,
     }
 
     impl eframe::App for Win {
@@ -1569,7 +1610,7 @@ mod gui {
                     ui.label(RichText::new("xyntate").size(19.0).strong().color(TEXT));
                     ui.label(RichText::new("failover proxy").size(10.5).color(MUTE));
                     ui.add_space(16.0);
-                    for (tab, name) in [(Tab::Live, "Live"), (Tab::Usage, "Usage"), (Tab::Warp, "Cloudflare")] {
+                    for (tab, name) in [(Tab::Live, "Live"), (Tab::Usage, "Usage"), (Tab::Ip, "IP"), (Tab::Warp, "Cloudflare")] {
                         let on = self.tab == tab;
                         let text = RichText::new(name).size(13.0).color(if on { TEXT } else { MUTE });
                         let r = ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(Stroke::NONE));
@@ -1610,7 +1651,7 @@ mod gui {
                             let warp = v.get("warp").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
                             let on = warp.contains("connected");
                             pill(ui, if on { "warp on" } else { "warp off" }, if on { OK } else { FAIL });
-                            pill(ui, &ip_short(ip), ACCENT);
+                            ui.label(RichText::new(ip).monospace().size(12.0).color(ACCENT));
                         } else {
                             pill(ui, "proxy offline", FAIL);
                         }
@@ -1691,6 +1732,11 @@ mod gui {
                 Tab::Usage => {
                     egui::CentralPanel::default().show(ui, |ui| {
                         usage(ui, &state, time);
+                    });
+                }
+                Tab::Ip => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ip_page(ui, &state, &tx, &warp_step, time, &mut self.copied);
                     });
                 }
                 Tab::Warp => {
@@ -2058,6 +2104,166 @@ mod gui {
         });
     }
 
+    /// Where we leave from, and where we have been: the exit ip, the /64 the free limit is
+    /// counted against, and every previous exit with what it cost.
+    fn ip_page(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32, copied: &mut Option<(String, f64)>) {
+        let Some(v) = state else {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("proxy offline — nothing answers on :20129").size(13.0).color(FAIL));
+            });
+            return;
+        };
+        let trace = v.get("trace").cloned().unwrap_or(Value::Null);
+        let ip = v.get("egress").and_then(Value::as_str).unwrap_or("").to_string();
+        let block = trace.get("block").and_then(Value::as_str).unwrap_or("").to_string();
+        let loc = trace.get("loc").and_then(Value::as_str).unwrap_or("").to_string();
+        let colo = trace.get("colo").and_then(Value::as_str).unwrap_or("").to_string();
+        let seen = trace.get("at").and_then(Value::as_i64).unwrap_or(0);
+        let local = v.get("localIp").and_then(Value::as_str).unwrap_or("").to_string();
+        let warp = v.get("warp").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let on = warp.to_ascii_lowercase().contains("connected");
+        let installed = v.get("warpInstalled").and_then(Value::as_bool).unwrap_or(false);
+        let hop = v.get("hop").cloned().unwrap_or(Value::Null);
+        let busy = hop.get("running").and_then(Value::as_bool).unwrap_or(false);
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("YOUR EXIT IP").size(11.0).strong());
+                dot(ui, if on { OK } else { FAIL }, time);
+                ui.label(RichText::new("every request leaves from here · the free limit is counted per /64").size(11.0).color(MUTE));
+            });
+            ui.add_space(6.0);
+
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 12.0).max(320.0));
+                    card(ui, |ui| {
+                        ui.label(
+                            RichText::new(if ip.is_empty() { "no ip yet" } else { ip.as_str() })
+                                .monospace()
+                                .size(24.0)
+                                .strong()
+                                .color(if ip.is_empty() { MUTE } else { TEXT }),
+                        );
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format!("block  {}", if block.is_empty() { "?" } else { block.as_str() })).monospace().size(12.0).color(ACCENT));
+                            ui.label(RichText::new("·").size(12.0).color(MUTE));
+                            ui.label(RichText::new(format!("{} · colo {}", if loc.is_empty() { "?" } else { loc.as_str() }, if colo.is_empty() { "?" } else { colo.as_str() })).size(12.0).color(DIM));
+                            ui.label(RichText::new("·").size(12.0).color(MUTE));
+                            ui.label(RichText::new(format!("lan {}", if local.is_empty() { "?" } else { local.as_str() })).monospace().size(11.5).color(MUTE));
+                            ui.label(RichText::new("·").size(12.0).color(MUTE));
+                            ui.label(RichText::new(format!("checked {} ago", ago(seen))).size(11.0).color(MUTE));
+                        });
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            let label = if busy { "Rotating…".to_string() } else { "Rotate IP".to_string() };
+                            let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(BG))
+                                .fill(if busy { ACCENT.gamma_multiply(0.45) } else { ACCENT })
+                                .stroke(Stroke::NONE);
+                            if ui.add_enabled(!busy, btn).clicked() {
+                                let _ = tx.send(Cmd::Hop);
+                            }
+                            if ui.add_enabled(installed && !on, egui::Button::new("Connect WARP")).clicked() {
+                                let _ = tx.send(Cmd::Warp("connect"));
+                            }
+                            if ui.add_enabled(installed && on, egui::Button::new("Disconnect")).clicked() {
+                                let _ = tx.send(Cmd::Warp("disconnect"));
+                            }
+                            if ui.add_enabled(installed, egui::Button::new("Refresh")).clicked() {
+                                let _ = tx.send(Cmd::Warp("status"));
+                            }
+                            let flash = copied.as_ref().map(|(_, t)| now() as f64 - t < 1.5).unwrap_or(false);
+                            if ui.button("Copy IP").clicked() && !ip.is_empty() {
+                                ui.ctx().copy_text(ip.clone());
+                                *copied = Some(("ip".to_string(), now() as f64));
+                            }
+                            if flash {
+                                ui.label(RichText::new("copied").size(11.5).color(OK));
+                            }
+                        });
+                        if !step.is_empty() || busy {
+                            ui.add_space(6.0);
+                            let s = if !step.is_empty() { step.to_string() } else { hop.get("step").and_then(Value::as_str).unwrap_or("starting").to_string() };
+                            ui.label(RichText::new(short(&s, 80)).size(11.0).color(if busy { LIMIT } else { DIM }));
+                            if busy {
+                                let started = hop.get("started").and_then(Value::as_i64).unwrap_or(0);
+                                let elapsed = if started > 0 { (now() - started).max(0) } else { 0 };
+                                ui.add_space(4.0);
+                                bar(ui, (elapsed as f32 / 70.0).clamp(0.02, 1.0), LIMIT, (ui.available_width() - 4.0).max(120.0));
+                            }
+                        }
+                    });
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.set_width((ui.available_width() - 352.0).max(360.0));
+                    cap(ui, "ip history");
+                    ui.add_space(4.0);
+                    card(ui, |ui| {
+                        let widths = [224.0f32, 152.0, 44.0, 40.0, 60.0, 46.0, 54.0];
+                        row(ui, &widths, vec![
+                            ("ip".to_string(), MUTE, false),
+                            ("block".to_string(), MUTE, false),
+                            ("req".to_string(), MUTE, false),
+                            ("lim".to_string(), MUTE, false),
+                            ("tokens".to_string(), MUTE, false),
+                            ("last".to_string(), MUTE, false),
+                            ("state".to_string(), MUTE, false),
+                        ]);
+                        ui.add_space(3.0);
+                        ui.separator();
+                        let mut ips: Vec<&Value> = v.get("ips").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+                        ips.sort_by_key(|x| -(x.get("last").and_then(Value::as_i64).unwrap_or(0)));
+                        if ips.is_empty() {
+                            ui.add_space(3.0);
+                            ui.label(RichText::new("no traffic yet").size(12.0).color(MUTE));
+                        }
+                        for (i, u) in ips.iter().enumerate() {
+                            let addr = u.get("ip").and_then(Value::as_str).unwrap_or("");
+                            let here = !ip.is_empty() && addr == ip;
+                            let burned = u.get("burned").and_then(Value::as_bool).unwrap_or(false);
+                            let (state_text, color) = if here {
+                                ("active", ACCENT)
+                            } else if burned {
+                                ("spent", LIMIT)
+                            } else {
+                                ("clean", OK)
+                            };
+                            let bg = if i % 2 == 1 { CARD2 } else { Color32::TRANSPARENT };
+                            Frame::NONE.fill(bg).inner_margin(Margin::symmetric(0, 3)).show(ui, |ui| {
+                                row(ui, &widths, vec![
+                                    (short(addr, 30), if here { ACCENT } else { TEXT }, true),
+                                    (short(u.get("block").and_then(Value::as_str).unwrap_or(""), 26), DIM, true),
+                                    (human(num(u, "requests")), DIM, false),
+                                    (human(num(u, "limits")), if num(u, "limits") > 0.0 { LIMIT } else { DIM }, false),
+                                    (human(num(u, "prompt") + num(u, "completion")), DIM, false),
+                                    (ago(u.get("last").and_then(Value::as_i64).unwrap_or(0)), MUTE, false),
+                                    (state_text.to_string(), color, false),
+                                ]);
+                            });
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+                ui.vertical(|ui| {
+                    ui.set_width(320.0);
+                    ip_cards(ui, v);
+                });
+            });
+            ui.add_space(12.0);
+        });
+    }
+
     fn warp(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32) {
         let Some(v) = state else {
             ui.add_space(12.0);
@@ -2174,8 +2380,33 @@ mod gui {
 
 // ---------------------------------------------------------------- main
 
+/// `xyntate.exe --ip`: the current exit without opening the window. Same plain-http trace
+/// endpoint the proxy uses (this binary carries no TLS stack).
+fn print_ip() {
+    let cfg = load_config();
+    let body = reqwest::blocking::get(&cfg.egress_url).ok().and_then(|r| r.text().ok()).unwrap_or_default();
+    let field = |k: &str| -> String {
+        body.lines()
+            .filter_map(|l| l.split_once('='))
+            .find(|(a, _)| a.trim() == k)
+            .map(|(_, v)| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    let ip = field("ip");
+    println!("exit ip   {}", if ip.is_empty() { "unknown" } else { ip.as_str() });
+    println!("block     {}", block_key(&ip));
+    println!("location  {} · colo {}", field("loc"), field("colo"));
+    println!("warp      {}", if field("warp") == "on" { "on" } else { "off" });
+    println!("lan       {}", local_ip());
+}
+
 fn main() {
-    let headless = std::env::args().any(|a| a == "--headless");
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--ip") {
+        print_ip();
+        return;
+    }
+    let headless = args.iter().any(|a| a == "--headless");
     if headless {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()

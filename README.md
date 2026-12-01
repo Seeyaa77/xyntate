@@ -57,10 +57,16 @@ shows how many exits are spent today.
   9router usage feed, per-ip cards.
 - **Usage** — quota burn per ip, usage by model, last 7 days, latest requests. Read from
   9router's own sqlite, so traffic that never touches the proxy shows up too.
+- **IP** — the exit you are on right now: full address, the `/64` the free limit is counted
+  against, country and Cloudflare colo, your lan address, and when it was last checked. Buttons
+  for rotate / connect / disconnect / copy. Below it: every previous exit with requests, limits,
+  tokens, when it was last used and whether it is active, clean or already spent today.
 - **Cloudflare** — WARP status, connect / disconnect / rotate ip, install detection with a
   download button.
 
 `xyntate.exe --headless` runs the proxy only, no window (this is what autostart uses).
+`xyntate.exe --ip` prints the exit ip, block, location, warp state and lan address without
+opening anything.
 
 Per-ip "remaining quota" is not stored anywhere by 9router, so the Usage tab shows what was
 measured instead: answers served since that ip last hit a limit, and the longest run ever
