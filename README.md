@@ -1,5 +1,7 @@
 # xyntate
 
+<img src="assets/logo.png" alt="xyntate" width="88" align="right">
+
 Failover proxy for [9router](https://github.com/decolua/9router). Sits between your client and
 9router, and when a model hits a rate limit it rotates the Cloudflare WARP exit ip and retries —
 so the limit never reaches the client.

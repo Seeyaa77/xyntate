@@ -1631,7 +1631,13 @@ mod gui {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1180.0, 780.0])
                 .with_min_inner_size([980.0, 620.0])
-                .with_title("xyntate"),
+                .with_title("xyntate")
+                // same mark as the exe, so the taskbar and the title bar agree
+                .with_icon(egui::IconData {
+                    rgba: include_bytes!("../../assets/icon64.rgba").to_vec(),
+                    width: 64,
+                    height: 64,
+                }),
             ..Default::default()
         };
         let _ = eframe::run_native(
