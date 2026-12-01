@@ -89,6 +89,9 @@ observed before one (`~N`).
 
 ## config.json
 
+Missing or unparsable? The app writes a default one next to the exe and keeps the old file as
+`config.json.broken`, then logs why in `xyntate.log`. It never fails to start over it.
+
 | key | meaning |
 |---|---|
 | `port` / `host` | where the proxy listens (20129) |

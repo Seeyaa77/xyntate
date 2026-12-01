@@ -34,7 +34,7 @@ const EVENT_KEEP: usize = 200;
 
 // ---------------------------------------------------------------- config
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Config {
     #[serde(default = "d_port")]
@@ -110,10 +110,75 @@ fn base_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from("."))
 }
 
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            port: d_port(),
+            host: d_host(),
+            upstream: "http://127.0.0.1:20128/v1".into(),
+            api_key: String::new(),
+            // A fresh download has to be able to route before anyone edits a file.
+            models: vec!["oc/deepseek-v4.1-flash-free".into(), "a1/deepseek-v4.1-flash".into(), "oc/beam-free".into()],
+            model: None,
+            force_model: true,
+            max_hops: d_max_hops(),
+            hop_tries: d_tries(),
+            turbo_file: d_turbo(),
+            turbo_url: d_turbo_url(),
+            hop_gap_ms: d_gap(),
+            warp_cli: d_warp(),
+            egress_url: d_egress(),
+            router_db: d_sqlite(),
+            repo: d_repo(),
+            auto_update: true,
+        }
+    }
+}
+
+fn save_config(cfg: &Config, path: &str) {
+    if let Ok(text) = serde_json::to_string_pretty(cfg) {
+        let _ = std::fs::write(path, text + "\n");
+    }
+}
+
+/// A missing or broken config used to panic here, which on a window app means: no window,
+/// no console, no message. Start on defaults, write the file so it can be edited, and say so.
 fn load_config() -> Config {
-    let path = std::env::var("HOP_CONFIG").unwrap_or_else(|_| base_dir().join("config.json").to_string_lossy().to_string());
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
-    serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad config {path}: {e}"))
+    let path = std::env::var("HOP_CONFIG")
+        .unwrap_or_else(|_| base_dir().join("config.json").to_string_lossy().to_string());
+    let log = base_dir().join("xyntate.log").to_string_lossy().to_string();
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str::<Config>(&text) {
+            Ok(cfg) => cfg,
+            Err(e) => {
+                let _ = std::fs::copy(&path, format!("{path}.broken"));
+                log_line(&log, &format!("config {path} does not parse ({e}); running on defaults, old file kept as .broken"));
+                let cfg = Config::default();
+                save_config(&cfg, &path);
+                cfg
+            }
+        },
+        Err(_) => {
+            let cfg = Config::default();
+            save_config(&cfg, &path);
+            log_line(&log, &format!("no config at {path}; wrote a default one"));
+            cfg
+        }
+    }
+}
+
+/// Nothing else can report a crash: the release has no console.
+fn message_box(title: &str, text: &str) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        unsafe extern "system" {
+            fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, utype: u32) -> i32;
+        }
+        let wide = |s: &str| std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect::<Vec<u16>>();
+        let (t, c) = (wide(text), wide(title));
+        unsafe { MessageBoxW(0, t.as_ptr(), c.as_ptr(), 0x10) };
+    }
 }
 
 // ---------------------------------------------------------------- stats
@@ -2763,6 +2828,15 @@ fn print_ip() {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        use std::io::Write;
+        let msg = info.to_string();
+        log_line(&base_dir().join("xyntate.log").to_string_lossy(), &format!("PANIC {msg}"));
+        let _ = std::io::stderr().write_all(format!("{msg}\n").as_bytes());
+        if std::thread::current().name() == Some("main") {
+            message_box("xyntate stopped", &msg);
+        }
+    }));
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--ip") {
         print_ip();
