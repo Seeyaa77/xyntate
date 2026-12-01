@@ -1171,8 +1171,15 @@ async fn api_update(State(app): State<Arc<App>>) -> Response {
         let state = app.update.lock().unwrap().state.clone();
         return Json(json!({ "ok": true, "state": state })).into_response();
     }
-    if app.update.lock().unwrap().url.is_empty() {
-        return Json(json!({ "ok": false, "step": "no newer release known yet" })).into_response();
+    {
+        let u = app.update.lock().unwrap();
+        if u.url.is_empty() {
+            return Json(json!({ "ok": false, "step": "no newer release known yet" })).into_response();
+        }
+        // The button must not reinstall the build that is already running.
+        if !is_newer(&u.latest, env!("CARGO_PKG_VERSION")) {
+            return Json(json!({ "ok": false, "step": "already on the newest release" })).into_response();
+        }
     }
     app.update.lock().unwrap().state = "downloading".into();
     let app2 = app.clone();

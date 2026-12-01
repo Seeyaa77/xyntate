@@ -54,7 +54,7 @@ shows how many exits are spent today and how many rows the shared list has.
 ## Updates
 
 The proxy asks GitHub for the newest release right after it boots and every half hour. When a
-newer tag exists it shows up in the window's top bar (`v0.2.1 ready`) and can be installed with
+newer tag exists it shows up in the window's top bar (`v0.3.0 ready`, for example) and can be installed with
 one click, which drops the new exe next to the old one and restarts headless.
 
 With `autoUpdate` on (the default) it installs by itself, but only when no request has gone
