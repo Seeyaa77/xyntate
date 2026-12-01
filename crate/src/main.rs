@@ -1920,6 +1920,55 @@ mod gui {
             .inner
     }
 
+    const SUPPORT_URL: &str = "https://saweria.co/skirtorc";
+
+    fn open_url(url: &str) {
+        // The default browser, through cmd so any handler works, with no console flash.
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .creation_flags(0x0800_0000)
+            .spawn();
+    }
+
+    fn heart(p: &egui::Painter, c: egui::Pos2, r: f32, col: Color32) {
+        p.circle_filled(c + egui::vec2(-r * 0.46, -r * 0.26), r * 0.62, col);
+        p.circle_filled(c + egui::vec2(r * 0.46, -r * 0.26), r * 0.62, col);
+        p.add(egui::Shape::convex_polygon(
+            vec![c + egui::vec2(-r, -0.02), c + egui::vec2(r, -0.02), c + egui::vec2(0.0, r * 1.22)],
+            col,
+            Stroke::NONE,
+        ));
+    }
+
+    fn support_button(ui: &mut egui::Ui) {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(86.0, 24.0), egui::Sense::click());
+        let hot = Color32::from_rgb(255, 108, 148);
+        let col = if resp.hovered() { hot } else { Color32::from_rgb(219, 86, 124) };
+        let bg = if resp.hovered() { Color32::from_rgb(41, 24, 31) } else { Color32::from_rgb(32, 21, 27) };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(7),
+            bg,
+            Stroke::new(1.0, col.gamma_multiply(0.5)),
+            egui::StrokeKind::Inside,
+        );
+        heart(ui.painter(), rect.left_center() + egui::vec2(14.0, 0.0), 5.4, col);
+        ui.painter().text(
+            rect.left_top() + egui::vec2(25.0, 5.0),
+            egui::Align2::LEFT_TOP,
+            "Support",
+            egui::FontId::proportional(11.5),
+            col,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if resp.clicked() {
+            open_url(SUPPORT_URL);
+        }
+        resp.on_hover_text("support this project · saweria.co/skirtorc");
+    }
+
     fn cap(ui: &mut egui::Ui, text: &str) {
         ui.label(RichText::new(text.to_uppercase()).size(10.0).color(MUTE));
     }
@@ -2039,6 +2088,7 @@ mod gui {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
+                        support_button(ui);
                         let label = if hop_running { format!("Rotating… {hop_elapsed}s") } else { "Rotate IP".to_string() };
                         let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(BG))
                             .fill(if hop_running { ACCENT.gamma_multiply(0.45) } else { ACCENT })

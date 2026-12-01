@@ -85,6 +85,9 @@ through for two minutes — a swap never lands in the middle of a stream. Downlo
 - **Cloudflare** — WARP status, connect / disconnect / rotate ip, install detection with a
   download button.
 
+The **Support** button in the header (heart, top right) opens https://saweria.co/skirtorc in your
+browser. Nothing else depends on it.
+
 `xyntate.exe --headless` runs the proxy only, no window (this is what autostart uses).
 `xyntate.exe --ip` prints the exit ip, block, location, warp state and lan address without
 opening anything.
