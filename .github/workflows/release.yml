@@ -38,11 +38,16 @@ jobs:
           Compress-Archive -Path dist/xyntate.exe, dist/config.json, dist/README.md, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
       - name: installer
         shell: pwsh
+        timeout-minutes: 15
         run: |
-          choco install innosetup --no-progress -y
-          $iscc = (Get-ChildItem 'C:\Program Files*' -Filter ISCC.exe -Recurse | Select-Object -First 1).FullName
-          & $iscc "/DMyVersion=${{ steps.v.outputs.value }}" installer\xyntate.iss
-          Get-ChildItem dist\xyntate-setup-*.exe | ForEach-Object { "setup: {0} bytes" -f $_.Length }
+          choco install innosetup --no-progress -y --limit-output | Out-Null
+          $iscc = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe'
+          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) { throw 'ISCC.exe not found after installing Inno Setup' }
+          & $iscc "/DMyVersion=${{ steps.v.outputs.value }}" installer\xyntate.iss | Select-Object -Last 5
+          Get-ChildItem dist\xyntate-setup-*.exe | ForEach-Object { "setup: $($_.Name) $($_.Length) bytes" }
       - uses: actions/upload-artifact@v4
         with:
           name: xyntate-windows-x64
