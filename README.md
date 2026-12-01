@@ -18,9 +18,15 @@ client (opencode, pi, anything OpenAI-compatible)
 
 ## Download
 
-Grab `xyntate-windows-x64.zip` from [Releases](../../releases). It contains the exe, a
-`config.json` template and the launchers. Unzip anywhere, fill in `config.json`, run
-`xyntate.exe`.
+Two downloads from [Releases](../../releases):
+
+- `xyntate-setup-x.y.z.exe` — the installer. Installs the app, a Start-menu entry, an
+  uninstaller and (optionally) an autostart entry, then opens the window.
+- `xyntate-windows-x64.zip` — portable. Unzip anywhere and run `xyntate.exe`.
+
+Either way you get the window and the proxy from one launch: the window brings the proxy up
+itself when nothing is listening on the port yet, and just polls it when the autostart copy is
+already running.
 
 Point your client at `http://127.0.0.1:20129/v1` with your 9router api key.
 

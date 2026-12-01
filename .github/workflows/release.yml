@@ -19,23 +19,42 @@ jobs:
       - name: build
         working-directory: crate
         run: cargo build --release
+      - name: version
+        id: v
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path crate/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          "value=$v" >> $env:GITHUB_OUTPUT
       - name: stage
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
+          New-Item -ItemType Directory -Force dist/assets, dist/scripts | Out-Null
           Copy-Item crate/target/release/xyntate.exe dist/xyntate.exe
           Copy-Item config.example.json dist/config.json
+          Copy-Item README.md dist/README.md
+          Copy-Item assets/xyntate.ico dist/assets/
           Copy-Item scripts/start.bat, scripts/start-hidden.vbs, scripts/install-autostart.bat dist/
-          Compress-Archive -Path dist/* -DestinationPath dist/xyntate-windows-x64.zip -Force
+          Copy-Item scripts/start-hidden.vbs dist/scripts/
+          Compress-Archive -Path dist/xyntate.exe, dist/config.json, dist/README.md, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
+      - name: installer
+        shell: pwsh
+        run: |
+          choco install innosetup --no-progress -y
+          $iscc = (Get-ChildItem 'C:\Program Files*' -Filter ISCC.exe -Recurse | Select-Object -First 1).FullName
+          & $iscc "/DMyVersion=${{ steps.v.outputs.value }}" installer\xyntate.iss
+          Get-ChildItem dist\xyntate-setup-*.exe | ForEach-Object { "setup: {0} bytes" -f $_.Length }
       - uses: actions/upload-artifact@v4
         with:
           name: xyntate-windows-x64
-          path: dist/xyntate-windows-x64.zip
+          path: |
+            dist/xyntate-windows-x64.zip
+            dist/xyntate-setup-*.exe
       - name: publish
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/xyntate.exe
+            dist/xyntate-setup-*.exe
             dist/xyntate-windows-x64.zip
+            dist/xyntate.exe
           generate_release_notes: true

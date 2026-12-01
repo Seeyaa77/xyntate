@@ -2850,6 +2850,23 @@ fn main() {
             .expect("tokio runtime");
         rt.block_on(serve());
     } else {
+        // A desktop user launches only the window, so it brings the proxy up itself when
+        // nothing is serving the port yet, and backs off to polling when the autostart
+        // headless copy already owns it.
+        let cfg = load_config();
+        let addr = format!("{}:{}", cfg.host, cfg.port);
+        let busy = addr
+            .parse()
+            .ok()
+            .map(|a| std::net::TcpStream::connect_timeout(&a, Duration::from_millis(300)).is_ok())
+            .unwrap_or(false);
+        if !busy {
+            std::thread::spawn(|| {
+                if let Ok(rt) = tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+                    rt.block_on(serve());
+                }
+            });
+        }
         gui::run();
     }
 }
