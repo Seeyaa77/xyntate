@@ -1,0 +1,87 @@
+# xyntate
+
+Failover proxy for [9router](https://github.com/decolua/9router). Sits between your client and
+9router, and when a model hits a rate limit it rotates the Cloudflare WARP exit ip and retries —
+so the limit never reaches the client.
+
+```
+client (opencode, pi, anything OpenAI-compatible)
+        |
+        v
+  http://127.0.0.1:20129/v1        <- xyntate
+        |
+        v
+  http://127.0.0.1:20128/v1        <- 9router
+```
+
+## Download
+
+Grab `xyntate-windows-x64.zip` from [Releases](../../releases). It contains the exe, a
+`config.json` template and the launchers. Unzip anywhere, fill in `config.json`, run
+`xyntate.exe`.
+
+Point your client at `http://127.0.0.1:20129/v1` with your 9router api key.
+
+## How a limit is handled
+
+1. The reply is classified. 429/402 or rate-limit/quota text = limit. "not licensed",
+   "invalid api key", "deprecated", "model is unavailable" = hard failure, returned as-is.
+2. On a limit: **rotate the WARP exit ip, then retry the same model.** The cap is per ip, so a
+   fresh ip usually serves the same model again.
+3. If 9router answered in under 400 ms it replayed its own cached failure for that
+   (connection, model) pair — the cache, not the ip, is the blocker — so that retry moves to the
+   next model in the pool instead.
+4. After `maxHops` attempts the limit is passed to the caller.
+
+## Window
+
+`xyntate.exe` with no arguments opens the window:
+
+- **Live** — stat cards, live traffic through the proxy (time, model, tokens, result, took, ago),
+  9router usage feed, per-ip cards.
+- **Usage** — quota burn per ip, usage by model, last 7 days, latest requests. Read from
+  9router's own sqlite, so traffic that never touches the proxy shows up too.
+- **Cloudflare** — WARP status, connect / disconnect / rotate ip, install detection with a
+  download button.
+
+`xyntate.exe --headless` runs the proxy only, no window (this is what autostart uses).
+
+Per-ip "remaining quota" is not stored anywhere by 9router, so the Usage tab shows what was
+measured instead: answers served since that ip last hit a limit, and the longest run ever
+observed before one (`~N`).
+
+## config.json
+
+| key | meaning |
+|---|---|
+| `port` / `host` | where the proxy listens (20129) |
+| `upstream` / `apiKey` | 9router base url + key |
+| `models` | pool used for retries, in order |
+| `forceModel` | true = every request uses the pool, false = attempt 0 keeps the caller's model |
+| `maxHops` | limit retries before giving up |
+| `hopGapMs` | minimum spacing between automatic rotations |
+| `warpCli` | warp-cli.exe path |
+| `egressUrl` | plain-http url used to read the current exit ip (the binary has no TLS stack) |
+| `routerDb` | 9router sqlite, read for the Usage tab |
+
+`config.json`, `usage.json`, `xyntate.log` and the exe all live next to each other and are
+gitignored — only `config.example.json` is committed.
+
+## Build
+
+```
+scripts\build.bat      # local: cargo build --release, copies the exe next to config.json
+```
+
+Needs a Rust toolchain and a C compiler (`rusqlite` builds sqlite from source; the script adds
+mingw gcc to PATH). CI does the same on `windows-latest` and attaches the exe to the release on
+every `v*` tag.
+
+## Layout
+
+```
+crate/                  rust source (Cargo.toml, src/main.rs)
+scripts/                build.bat, start.bat, start-hidden.vbs, install-autostart.bat
+.github/workflows/      release build for windows
+config.example.json     template
+```

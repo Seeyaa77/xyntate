@@ -1,0 +1,2004 @@
+// No console window in release: the window mode is the UI, headless logs to hop.log.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+// xyntate - one binary, two modes:
+//
+//   xyntate.exe --headless   proxy on :20129 (autostart, no window)
+//   xyntate.exe              native window showing the proxy's live state
+//
+// opencode -> 127.0.0.1:20129/v1 -> 9router :20128/v1 -> provider
+//
+// On a limit reply the proxy moves to the next model in the pool and, when the limit is a
+// real one rather than a cached replay, rotates the Cloudflare WARP egress before retrying.
+// The client only ever sees a normal answer.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use axum::body::{Body, Bytes};
+use axum::extract::State;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::StreamExt;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::net::TcpListener;
+
+const INSTANT_MS: u128 = 400;
+const EVENT_KEEP: usize = 200;
+
+// ---------------------------------------------------------------- config
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Config {
+    #[serde(default = "d_port")]
+    port: u16,
+    #[serde(default = "d_host")]
+    host: String,
+    upstream: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    models: Vec<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default = "d_true")]
+    force_model: bool,
+    #[serde(default = "d_max_hops")]
+    max_hops: u32,
+    #[serde(default = "d_gap")]
+    hop_gap_ms: u64,
+    #[serde(default = "d_warp")]
+    warp_cli: String,
+    #[serde(default = "d_egress")]
+    egress_url: String,
+    #[serde(default = "d_sqlite")]
+    router_db: String,
+}
+
+fn d_port() -> u16 { 20129 }
+fn d_host() -> String { "127.0.0.1".into() }
+fn d_true() -> bool { true }
+fn d_max_hops() -> u32 { 3 }
+fn d_gap() -> u64 { 15000 }
+fn d_warp() -> String { "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe".into() }
+fn d_egress() -> String { "http://cloudflare.com/cdn-cgi/trace".into() }
+fn d_sqlite() -> String { "C:/Users/fakeg/AppData/Roaming/9router/db/data.sqlite".into() }
+
+impl Config {
+    fn pool(&self) -> Vec<String> {
+        if !self.models.is_empty() {
+            self.models.clone()
+        } else {
+            self.model.clone().into_iter().collect()
+        }
+    }
+}
+
+fn base_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."))
+}
+
+fn load_config() -> Config {
+    let path = std::env::var("HOP_CONFIG").unwrap_or_else(|_| base_dir().join("config.json").to_string_lossy().to_string());
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("bad config {path}: {e}"))
+}
+
+// ---------------------------------------------------------------- stats
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+#[serde(default)]
+struct IpUsage {
+    requests: u64,
+    ok: u64,
+    limits: u64,
+    hops: u64,
+    prompt: u64,
+    completion: u64,
+    first: i64,
+    last: i64,
+    /// Answers served since this ip last hit a limit: how much of its quota is spent.
+    since_limit: u64,
+    /// Longest run of answers this ip ever got before a limit — the floor of its real cap.
+    best_burn: u64,
+    limit_at: i64,
+    limit_model: String,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+struct ModelUsage {
+    requests: u64,
+    limits: u64,
+    prompt: u64,
+    completion: u64,
+}
+
+#[derive(Default, Serialize, Deserialize, Clone)]
+struct Stats {
+    started: i64,
+    requests: u64,
+    ok: u64,
+    failed: u64,
+    limits: u64,
+    hops: u64,
+    prompt: u64,
+    completion: u64,
+    by_ip: BTreeMap<String, IpUsage>,
+    by_model: BTreeMap<String, ModelUsage>,
+    last_hop: Option<HopInfo>,
+    last_error: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct HopInfo {
+    at: i64,
+    ok: bool,
+    before: String,
+    after: String,
+    reason: String,
+}
+
+/// Live rotation progress, so the window shows what is happening instead of a
+/// button frozen on "rotating".
+#[derive(Default, Clone, Serialize)]
+struct HopState {
+    running: bool,
+    step: String,
+    started: i64,
+}
+
+/// What one finished attempt did. Drives the colour of a live-feed row.
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum Ev {
+    Ok,
+    Limit,
+    Fail,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Event {
+    t: i64,
+    model: String,
+    prompt: u64,
+    completion: u64,
+    ms: u64,
+    kind: Ev,
+    note: String,
+}
+
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+// ---------------------------------------------------------------- app
+
+struct App {
+    cfg: Config,
+    pool: Vec<String>,
+    http: reqwest::Client,
+    stats: Mutex<Stats>,
+    events: Mutex<VecDeque<Event>>,
+    real: Mutex<Value>,
+    hop_lock: tokio::sync::Mutex<()>,
+    hop: Mutex<HopState>,
+    warp_job: Mutex<HopState>,
+    egress: Mutex<String>,
+    warp: Mutex<String>,
+    dirty: AtomicBool,
+    state_path: String,
+    log_path: String,
+}
+
+fn log_line(path: &str, msg: &str) {
+    use std::io::Write;
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let line = format!("[{ts}] {msg}");
+    // WHY: the release runs as a window app with no console and may inherit a stdout pipe
+    // nobody drains; a blocking println! there froze the whole rotation mid-hop. The file
+    // is the only sink now.
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "{line}");
+    }
+}
+
+impl App {
+    fn log(&self, msg: &str) {
+        log_line(&self.log_path, msg);
+    }
+
+    /// Record where a rotation currently is: the window reads it, the log keeps it.
+    fn hop_step(&self, step: &str) {
+        {
+            let mut h = self.hop.lock().unwrap();
+            h.step = step.to_string();
+        }
+        self.log(&format!("HOP {step}"));
+    }
+
+    /// warp-cli lives where the installer put it; if the configured path is stale, fall
+    /// back to the standard one before deciding WARP is missing.
+    fn warp_bin(&self) -> String {
+        const ALT: &str = "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe";
+        if std::path::Path::new(&self.cfg.warp_cli).exists() {
+            self.cfg.warp_cli.clone()
+        } else if std::path::Path::new(ALT).exists() {
+            ALT.to_string()
+        } else {
+            self.cfg.warp_cli.clone()
+        }
+    }
+
+    fn warp_installed(&self) -> bool {
+        std::path::Path::new(&self.warp_bin()).exists()
+    }
+
+    fn ip_key(&self) -> String {
+        let ip = self.egress.lock().unwrap().clone();
+        if ip.is_empty() { "unknown".into() } else { ip }
+    }
+
+    /// Record one finished attempt: counters, the per-IP and per-model split, and one
+    /// row in the live feed.
+    fn record(&self, model: &str, ip: &str, prompt: u64, completion: u64, kind: Ev, note: &str, ms: u64) {
+        let t = now();
+        let limit = kind == Ev::Limit;
+        let ok = kind == Ev::Ok;
+        {
+            let mut st = self.stats.lock().unwrap();
+            st.requests += 1;
+            if ok { st.ok += 1 } else { st.failed += 1 }
+            if limit { st.limits += 1 }
+            st.prompt += prompt;
+            st.completion += completion;
+
+            let ipu = st.by_ip.entry(ip.to_string()).or_insert_with(|| IpUsage { first: t, ..Default::default() });
+            ipu.requests += 1;
+            if ok {
+                ipu.ok += 1;
+                ipu.since_limit += 1;
+            }
+            if limit {
+                ipu.limits += 1;
+                ipu.best_burn = ipu.best_burn.max(ipu.since_limit);
+                ipu.since_limit = 0;
+                ipu.limit_at = t;
+                ipu.limit_model = model.to_string();
+            }
+            ipu.prompt += prompt;
+            ipu.completion += completion;
+            ipu.last = t;
+
+            let mu = st.by_model.entry(model.to_string()).or_default();
+            mu.requests += 1;
+            if limit { mu.limits += 1 }
+            mu.prompt += prompt;
+            mu.completion += completion;
+        }
+        {
+            let mut ev = self.events.lock().unwrap();
+            ev.push_back(Event { t, model: model.to_string(), prompt, completion, ms, kind, note: note.to_string() });
+            while ev.len() > EVENT_KEEP {
+                ev.pop_front();
+            }
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    /// Milliseconds still owed to the hop gap; 0 when a hop may start now.
+    fn gap_wait_ms(&self) -> u64 {
+        let st = self.stats.lock().unwrap();
+        let Some(h) = &st.last_hop else { return 0 };
+        let gap = self.cfg.hop_gap_ms as i64; // already milliseconds: the old *1000 asked for 15000s
+        let since = (now() - h.at) * 1000;
+        if since < gap { (gap - since) as u64 } else { 0 }
+    }
+
+    fn note_hop(&self, ok: bool, before: &str, after: &str, reason: &str) {
+        let mut st = self.stats.lock().unwrap();
+        if ok {
+            st.hops += 1;
+        }
+        st.last_hop = Some(HopInfo { at: now(), ok, before: before.into(), after: after.into(), reason: reason.into() });
+        if ok {
+            st.by_ip.entry(after.to_string()).or_insert_with(|| IpUsage { first: now(), ..Default::default() }).hops += 1;
+        }
+        drop(st);
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn set_error(&self, msg: &str) {
+        self.stats.lock().unwrap().last_error = Some(msg.chars().take(300).collect());
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    fn summary(&self) -> (Option<HopInfo>, String) {
+        let st = self.stats.lock().unwrap();
+        (st.last_hop.clone(), self.egress.lock().unwrap().clone())
+    }
+
+    fn persist(&self) {
+        if !self.dirty.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let st = self.stats.lock().unwrap().clone();
+        if let Ok(txt) = serde_json::to_string(&st) {
+            let _ = std::fs::write(&self.state_path, txt);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn is_limit(text: &str, status: u16) -> bool {
+    let t = text.to_ascii_lowercase();
+    const HARD: [&str; 8] = ["paid model", "buy a plan", "not licensed", "invalid api key", "model is unavailable", "deprecated", "model_not_found", "does not exist"];
+    if HARD.iter().any(|h| t.contains(h)) {
+        return false;
+    }
+    if status == 429 || status == 402 {
+        return true;
+    }
+    const SOFT: [&str; 10] = ["rate limit", "rate_limit", "too many requests", "quota", "usage limit", "limit reached", "limit exceeded", "free limit", "capacity", "overloaded"];
+    SOFT.iter().any(|s| t.contains(s))
+}
+
+fn same_block(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if !a.contains(':') || !b.contains(':') {
+        return a == b;
+    }
+    let head = |ip: &str| ip.split(':').take(4).collect::<Vec<_>>().join(":");
+    head(a) == head(b)
+}
+
+/// Pull token counts out of a JSON body or an SSE tail.
+fn usage_of(text: &str) -> (u64, u64) {
+    let mut prompt = 0u64;
+    let mut completion = 0u64;
+    if let Ok(v) = serde_json::from_str::<Value>(text) {
+        if let Some(u) = v.get("usage") {
+            prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
+            completion = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(0);
+            return (prompt, completion);
+        }
+    }
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("data:") else { continue };
+        let Ok(v) = serde_json::from_str::<Value>(rest.trim()) else { continue };
+        if let Some(u) = v.get("usage") {
+            prompt = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(prompt);
+            completion = u.get("completion_tokens").and_then(Value::as_u64).unwrap_or(completion);
+        }
+    }
+    (prompt, completion)
+}
+
+fn err_json(status: u16, msg: &str, extra: Value) -> Response {
+    let mut e = json!({ "error": { "message": msg.chars().take(1000).collect::<String>(), "type": "upstream_error" } });
+    if let (Some(o), Some(x)) = (e.as_object_mut(), extra.as_object()) {
+        for (k, v) in x {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+    (code, Json(e)).into_response()
+}
+
+// ---------------------------------------------------------------- warp
+
+const WARP_TIMEOUT: Duration = Duration::from_secs(20);
+const HOP_DEADLINE: Duration = Duration::from_secs(70);
+
+/// warp-cli can sit on a prompt or a daemon that never answers, so every call is capped
+/// and gets a null stdin: no inherited console, no waiting for input, no zombie child.
+async fn warp_cli(app: &App, args: &[&str]) -> String {
+    let run = tokio::process::Command::new(app.warp_bin())
+        .args(args)
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let out = match tokio::time::timeout(WARP_TIMEOUT, run).await {
+        Ok(v) => v,
+        Err(_) => return format!("warp-cli {} timed out", args.join(" ")),
+    };
+    match out {
+        Ok(o) => {
+            let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let e = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            if s.is_empty() { e } else { s }
+        }
+        Err(e) => format!("warp-cli error: {e}"),
+    }
+}
+
+async fn egress_ip(app: &App) -> String {
+    let req = app.http.get(&app.cfg.egress_url).timeout(Duration::from_secs(8));
+    match req.send().await {
+        Ok(r) => {
+            let body = r.text().await.unwrap_or_default();
+            body.lines()
+                .find_map(|l| l.strip_prefix("ip="))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default()
+        }
+        Err(_) => String::new(),
+    }
+}
+
+async fn refresh_warp(app: &App) {
+    let st = warp_cli(app, &["status"]).await;
+    *app.warp.lock().unwrap() = st.lines().next().unwrap_or("unknown").to_string();
+}
+
+async fn hop(app: &App, reason: &str) -> bool {
+    // A rotation that wedged must never wedge the next one: take the lock or give up.
+    let guard = match tokio::time::timeout(Duration::from_secs(2), app.hop_lock.lock()).await {
+        Ok(g) => g,
+        Err(_) => {
+            app.set_error("a rotation is already running");
+            return false;
+        }
+    };
+    {
+        let mut h = app.hop.lock().unwrap();
+        h.running = true;
+        h.started = now();
+        h.step = "starting".into();
+    }
+    let ok = match tokio::time::timeout(HOP_DEADLINE, hop_run(app, reason)).await {
+        Ok(v) => v,
+        Err(_) => {
+            app.log("HOP timeout - gave up");
+            false
+        }
+    };
+    {
+        let mut h = app.hop.lock().unwrap();
+        h.running = false;
+        h.step = if ok { "done".into() } else { "failed".into() };
+    }
+    drop(guard);
+    ok
+}
+
+async fn hop_run(app: &App, reason: &str) -> bool {
+    // The gap spaces out automatic hops; a manual click should act now.
+    let wait = if reason == "manual" { 0 } else { app.gap_wait_ms() };
+    if wait > 0 {
+        app.hop_step(&format!("waiting {}s for the hop gap", wait.div_ceil(1000)));
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+
+    let before = {
+        let cur = app.egress.lock().unwrap().clone();
+        if cur.is_empty() { egress_ip(app).await } else { cur }
+    };
+    app.hop_step(&format!("rotating from {before}"));
+
+    warp_cli(app, &["tunnel", "rotate-keys"]).await;
+    app.hop_step("resetting endpoint");
+    warp_cli(app, &["tunnel", "endpoint", "reset"]).await;
+    app.hop_step("reconnecting");
+    warp_cli(app, &["disconnect"]).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    warp_cli(app, &["connect"]).await;
+
+    for i in 1..=12 {
+        // Step text only: twelve log lines per rotation buried the ones that matter.
+        app.hop.lock().unwrap().step = format!("waiting for a new ip ({i}/12)");
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let st = warp_cli(app, &["status"]).await;
+        if !st.to_ascii_lowercase().contains("connected") {
+            continue;
+        }
+        let ip = egress_ip(app).await;
+        if ip.is_empty() || same_block(&ip, &before) {
+            continue;
+        }
+        *app.egress.lock().unwrap() = ip.clone();
+        app.note_hop(true, &before, &ip, reason);
+        app.log(&format!("HOP ok egress={ip}"));
+        return true;
+    }
+
+    app.note_hop(false, &before, "", reason);
+    app.log("HOP failed - cloudflare kept the same block");
+    false
+}
+
+// ---------------------------------------------------------------- 9router usage
+
+fn router_usage(path: &str) -> Value {
+    // usageHistory timestamps are UTC ISO; a local-midnight filter silently drops the
+    // current evening's rows, so the window is a rolling 24h instead.
+    let since = (chrono::Utc::now() - chrono::Duration::hours(24)).format("%Y-%m-%dT%H:%M:%S").to_string();
+    let conn = match rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => return json!({ "error": e.to_string() }),
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+
+    let mut by_model: Vec<Value> = Vec::new();
+    let mut totals = json!({ "requests": 0, "prompt": 0, "completion": 0, "cost": 0.0 });
+    let sql = "select provider, model, count(*), coalesce(sum(promptTokens),0), coalesce(sum(completionTokens),0), coalesce(sum(cost),0) \
+               from usageHistory where timestamp >= ?1 group by provider, model order by 3 desc limit 12";
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map([&since], |r| {
+            Ok(json!({
+                "provider": r.get::<_, String>(0)?,
+                "model": r.get::<_, String>(1)?,
+                "requests": r.get::<_, i64>(2)?,
+                "prompt": r.get::<_, i64>(3)?,
+                "completion": r.get::<_, i64>(4)?,
+                "cost": r.get::<_, f64>(5)?,
+            }))
+        }) {
+            for row in rows.flatten() {
+                by_model.push(row);
+            }
+        }
+    }
+    if let Ok(mut stmt) = conn.prepare(
+        "select count(*), coalesce(sum(promptTokens),0), coalesce(sum(completionTokens),0), coalesce(sum(cost),0) \
+         from usageHistory where timestamp >= ?1",
+    ) {
+        if let Ok(row) = stmt.query_row([&since], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, f64>(3)?))
+        }) {
+            totals = json!({ "requests": row.0, "prompt": row.1, "completion": row.2, "cost": row.3 });
+        }
+    }
+
+    let mut recent: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(
+        "select timestamp, provider, model, promptTokens, completionTokens, cost, status \
+         from usageHistory order by id desc limit 40",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            let ts: String = r.get(0)?;
+            let at = chrono::DateTime::parse_from_rfc3339(&ts)
+                .map(|d| d.timestamp())
+                .unwrap_or(0);
+            Ok(json!({
+                "at": at,
+                "provider": r.get::<_, Option<String>>(1)?,
+                "model": r.get::<_, Option<String>>(2)?,
+                "prompt": r.get::<_, i64>(3)?,
+                "completion": r.get::<_, i64>(4)?,
+                "cost": r.get::<_, f64>(5)?,
+                "status": r.get::<_, Option<String>>(6)?,
+            }))
+        }) {
+            for row in rows.flatten() {
+                recent.push(row);
+            }
+        }
+    }
+
+    let mut daily: Vec<Value> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare("select dateKey, data from usageDaily order by dateKey desc limit 7") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (k, d) in rows.flatten() {
+                let parsed: Value = serde_json::from_str(&d).unwrap_or(Value::Null);
+                daily.push(json!({
+                    "date": k,
+                    "requests": parsed.get("requests").and_then(Value::as_i64).unwrap_or(0),
+                    "cost": parsed.get("cost").and_then(Value::as_f64).unwrap_or(0.0),
+                }));
+            }
+        }
+    }
+
+    json!({ "totals": totals, "byModel": by_model, "daily": daily, "recent": recent })
+}
+
+// ---------------------------------------------------------------- handlers
+
+async fn state(State(app): State<Arc<App>>) -> Response {
+    let st = app.stats.lock().unwrap().clone();
+    let events: Vec<Event> = app.events.lock().unwrap().iter().rev().take(80).cloned().collect();
+    let egress = app.egress.lock().unwrap().clone();
+    let warp = app.warp.lock().unwrap().clone();
+    let real = app.real.lock().unwrap().clone();
+    let hop = app.hop.lock().unwrap().clone();
+
+    let ips: Vec<Value> = st.by_ip.iter().map(|(ip, u)| json!({
+        "ip": ip, "requests": u.requests, "ok": u.ok, "limits": u.limits, "hops": u.hops,
+        "prompt": u.prompt, "completion": u.completion, "first": u.first, "last": u.last,
+        "sinceLimit": u.since_limit, "bestBurn": u.best_burn, "limitAt": u.limit_at, "limitModel": u.limit_model,
+    })).collect();
+    let models: Vec<Value> = st.by_model.iter().map(|(m, u)| json!({
+        "model": m, "requests": u.requests, "limits": u.limits, "prompt": u.prompt, "completion": u.completion,
+    })).collect();
+
+    Json(json!({
+        "hop": hop,
+        "egress": egress,
+        "warp": warp,
+        "pool": app.pool,
+        "now": now(),
+        "uptime": now() - st.started,
+        "stats": {
+            "requests": st.requests, "ok": st.ok, "failed": st.failed, "limits": st.limits, "hops": st.hops,
+            "prompt": st.prompt, "completion": st.completion,
+        },
+        "lastHop": st.last_hop,
+        "lastError": st.last_error,
+        "events": events,
+        "ips": ips,
+        "models": models,
+        "router": real,
+        "warpInstalled": app.warp_installed(),
+        "warpCli": app.warp_bin(),
+        "warpJob": app.warp_job.lock().unwrap().clone(),
+        "config": { "upstream": app.cfg.upstream, "maxHops": app.cfg.max_hops, "hopGapMs": app.cfg.hop_gap_ms },
+    }))
+    .into_response()
+}
+
+async fn api_hop(State(app): State<Arc<App>>) -> Response {
+    let ok = hop(&app, "manual").await;
+    let (last_hop, egress) = app.summary();
+    let hop = app.hop.lock().unwrap().clone();
+    Json(json!({ "ok": ok, "lastHop": last_hop, "egress": egress, "hop": hop })).into_response()
+}
+
+/// Cloudflare controls for the window: connect, disconnect, install, status.
+async fn api_warp(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
+    let action = req.get("action").and_then(Value::as_str).unwrap_or("status").to_string();
+
+    if action == "install" {
+        {
+            let mut j = app.warp_job.lock().unwrap();
+            if j.running {
+                return Json(json!({ "ok": false, "step": "install already running" })).into_response();
+            }
+            j.running = true;
+            j.started = now();
+            j.step = "downloading installer".into();
+        }
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            let msg = warp_install(&app2).await;
+            let ok = app2.warp_installed();
+            {
+                let mut j = app2.warp_job.lock().unwrap();
+                j.running = false;
+                j.step = msg;
+            }
+            app2.log(&format!("WARP install: {}", if ok { "installed" } else { "failed" }));
+            if ok {
+                refresh_warp(&app2).await;
+            }
+        });
+        return Json(json!({ "ok": true, "step": "downloading installer" })).into_response();
+    }
+
+    if !app.warp_installed() {
+        return Json(json!({ "ok": false, "installed": false, "step": "cloudflare warp is not installed" })).into_response();
+    }
+
+    let msg = match action.as_str() {
+        "connect" => warp_cli(&app, &["connect"]).await,
+        "disconnect" => warp_cli(&app, &["disconnect"]).await,
+        "rotate" => {
+            let ok = hop(&app, "manual").await;
+            let egress = app.egress.lock().unwrap().clone();
+            return Json(json!({ "ok": ok, "installed": true, "step": if ok { "rotated" } else { "rotation failed" }, "egress": egress })).into_response();
+        }
+        _ => warp_cli(&app, &["status"]).await,
+    };
+    refresh_warp(&app).await;
+    let status = app.warp.lock().unwrap().clone();
+    Json(json!({ "ok": true, "installed": true, "step": msg, "status": status })).into_response()
+}
+
+/// Downloads and installs the WARP client. curl.exe does the TLS (this binary has none)
+/// and msiexec runs the installer quietly; both are on every Windows box.
+async fn warp_install(app: &App) -> String {
+    const URL: &str = "https://downloads.cloudflareclient.com/v1/download/windows/ga";
+    let msi = std::env::temp_dir().join("cloudflare-warp.msi");
+    let _ = std::fs::remove_file(&msi);
+    let dl = tokio::process::Command::new("curl.exe")
+        .args(["-L", "-sS", "--max-time", "600", "-o"])
+        .arg(&msi)
+        .arg(URL)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output();
+    match tokio::time::timeout(Duration::from_secs(620), dl).await {
+        Ok(Ok(o)) if msi.exists() => {
+            let size = std::fs::metadata(&msi).map(|m| m.len()).unwrap_or(0);
+            if size < 1_000_000 {
+                return format!("download too small ({size} bytes): {}", String::from_utf8_lossy(&o.stderr).chars().take(80).collect::<String>());
+            }
+        }
+        Ok(Err(e)) => return format!("curl failed: {e}"),
+        _ => return "download timed out".into(),
+    }
+    app.warp_job.lock().unwrap().step = "installing".into();
+    let inst = tokio::process::Command::new("msiexec.exe")
+        .arg("/i")
+        .arg(&msi)
+        .args(["/qn", "/norestart"])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let _ = tokio::time::timeout(Duration::from_secs(600), inst).await;
+    for _ in 0..20 {
+        if app.warp_installed() {
+            return "installed".into();
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    "installer finished but warp-cli is still missing".into()
+}
+
+async fn models(State(app): State<Arc<App>>) -> Response {
+    let data: Vec<Value> = app.pool.iter().map(|m| json!({ "id": m, "object": "model", "owned_by": "xyntate" })).collect();
+    Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+async fn health() -> Response {
+    Json(json!({ "ok": true })).into_response()
+}
+
+async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let mut req: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(e) => return err_json(400, &format!("invalid JSON: {e}"), json!({})),
+    };
+    if app.pool.is_empty() {
+        return err_json(500, "no models configured", json!({}));
+    }
+    let stream = req.get("stream").and_then(Value::as_bool).unwrap_or(false);
+    let mut last = (0u16, String::new());
+
+    // Attempt 0 honours the model the caller asked for, so a harness like pi keeps its own
+    // model; a placeholder ("hop", or nothing) starts on the pool. Retries always walk the
+    // pool, which is what makes a limit disappear instead of reaching the caller.
+    let asked = req.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
+    let first = if asked.is_empty() || asked == "hop" || asked == "xyntate" { app.pool[0].clone() } else { asked };
+    // Set after a limit. A fresh ip is usually enough for the same model to work again, so the
+    // next attempt repeats it; only a cached 9router failure forces a different model.
+    let mut retry_model = String::new();
+
+    for attempt in 0..=app.cfg.max_hops {
+        let model = if app.cfg.force_model {
+            app.pool[(attempt as usize) % app.pool.len()].clone()
+        } else if attempt == 0 {
+            first.clone()
+        } else if retry_model.is_empty() {
+            app.pool[(attempt as usize) % app.pool.len()].clone()
+        } else {
+            retry_model.clone()
+        };
+        req["model"] = json!(model);
+        let ip = app.ip_key();
+        let started = std::time::Instant::now();
+
+        let sent = app
+            .http
+            .post(format!("{}/chat/completions", app.cfg.upstream))
+            .bearer_auth(&app.cfg.api_key)
+            .json(&req)
+            .send()
+            .await;
+
+        let resp = match sent {
+            Ok(r) => r,
+            Err(e) => {
+                let ms = started.elapsed().as_millis() as u64;
+                app.record(&model, &ip, 0, 0, Ev::Fail, "upstream unreachable", ms);
+                let msg = format!("upstream unreachable: {e}");
+                app.set_error(&msg);
+                return err_json(502, &msg, json!({ "hops": attempt }));
+            }
+        };
+
+        let status = resp.status();
+        if !status.is_success() {
+            let code = status.as_u16();
+            let text = resp.text().await.unwrap_or_default();
+            let ms = started.elapsed().as_millis();
+            if is_limit(&text, code) && attempt < app.cfg.max_hops {
+                // An instant rejection is 9router replaying its own cached failure for this
+                // (connection, model) pair, but the reason it cached one is the ip limit — so
+                // rotate either way. The cache, not the ip, is what forces a model change.
+                let cooled = ms < INSTANT_MS;
+                app.record(&model, &ip, 0, 0, Ev::Limit, if cooled { "cached replay + hop" } else { "rotating ip" }, ms as u64);
+                app.log(&format!(
+                    "LIMIT {code} {model}{} {}",
+                    if cooled { " (cooldown replay)" } else { "" },
+                    text.chars().take(120).collect::<String>().replace('\n', " ")
+                ));
+                last = (code, text);
+                hop(&app, "limit").await;
+                retry_model = if cooled {
+                    app.pool[(attempt as usize + 1) % app.pool.len()].clone()
+                } else {
+                    first.clone()
+                };
+                continue;
+            }
+            app.record(&model, &ip, 0, 0, Ev::Fail, "upstream error", ms as u64);
+            app.set_error(&text);
+            return err_json(code, &text, json!({ "hops": attempt }));
+        }
+
+        let ctype = resp.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+        if !stream {
+            let text = resp.text().await.unwrap_or_default();
+            let (p, c) = usage_of(&text);
+            let ms = started.elapsed().as_millis() as u64;
+            app.record(&model, &ip, p, c, Ev::Ok, "", ms);
+            app.log(&format!("OK {ms}ms {model} prompt={p} completion={c}"));
+            let ct = if ctype.is_empty() { "application/json".to_string() } else { ctype };
+            return (
+                [
+                    (header::CONTENT_TYPE, ct),
+                    (header::HeaderName::from_static("x-hop-model"), model),
+                ],
+                text,
+            )
+                .into_response();
+        }
+
+        // stream: forward chunks, tally usage when the body ends
+        let model_for_log = model.clone();
+        let app2 = app.clone();
+        let acc = Arc::new(Mutex::new(String::new()));
+        let acc2 = acc.clone();
+        let ip2 = ip.clone();
+        let started_ms = started;
+        let body_stream = futures_util::stream::unfold(resp.bytes_stream(), move |mut s| {
+            let app = app2.clone();
+            let acc = acc2.clone();
+            let model = model_for_log.clone();
+            let ip = ip2.clone();
+            async move {
+                match s.next().await {
+                    Some(Ok(chunk)) => {
+                        {
+                            let mut a = acc.lock().unwrap();
+                            if a.len() < 4_000_000 {
+                                a.push_str(&String::from_utf8_lossy(&chunk));
+                            }
+                        }
+                        Some((Ok::<_, std::io::Error>(chunk), s))
+                    }
+                    Some(Err(e)) => Some((Err(std::io::Error::other(e.to_string())), s)),
+                    None => {
+                        let text = acc.lock().unwrap().clone();
+                        let (p, c) = usage_of(&text);
+                        let ms = started_ms.elapsed().as_millis() as u64;
+                        app.record(&model, &ip, p, c, Ev::Ok, "", ms);
+                        app.log(&format!("OK stream {model} prompt={p} completion={c}"));
+                        None
+                    }
+                }
+            }
+        });
+        let ct = if ctype.is_empty() { "text/event-stream".to_string() } else { ctype };
+        return (
+            [
+                (header::CONTENT_TYPE, ct),
+                (header::CACHE_CONTROL, "no-cache, no-transform".to_string()),
+                (header::HeaderName::from_static("x-accel-buffering"), "no".to_string()),
+                (header::HeaderName::from_static("x-hop-model"), model),
+            ],
+            Body::from_stream(body_stream),
+        )
+            .into_response();
+    }
+
+    err_json(503, &format!("still limited after {} retries: {}", app.cfg.max_hops, last.1), json!({ "hops": app.cfg.max_hops }))
+}
+
+// ---------------------------------------------------------------- proxy mode
+
+async fn serve() {
+    let cfg = load_config();
+    let base = base_dir();
+    let pool = cfg.pool();
+    let state_path = base.join("usage.json").to_string_lossy().to_string();
+    let log_path = base.join("xyntate.log").to_string_lossy().to_string();
+
+    let mut stats: Stats = std::fs::read_to_string(&state_path)
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    if stats.started == 0 {
+        stats.started = now();
+    }
+
+    let app = Arc::new(App {
+        cfg: cfg.clone(),
+        pool,
+        http: reqwest::Client::builder().timeout(Duration::from_secs(600)).build().expect("http client"),
+        stats: Mutex::new(stats),
+        events: Mutex::new(VecDeque::new()),
+        real: Mutex::new(Value::Null),
+        hop_lock: tokio::sync::Mutex::new(()),
+        hop: Mutex::new(HopState::default()),
+        warp_job: Mutex::new(HopState::default()),
+        egress: Mutex::new(String::new()),
+        warp: Mutex::new("unknown".into()),
+        dirty: AtomicBool::new(false),
+        state_path,
+        log_path,
+    });
+
+    *app.egress.lock().unwrap() = egress_ip(&app).await;
+    refresh_warp(&app).await;
+    app.log(&format!(
+        "xyntate on http://{}:{}/v1 -> {} pool={:?} egress={}",
+        cfg.host, cfg.port, cfg.upstream, app.pool,
+        app.egress.lock().unwrap().clone()
+    ));
+
+    {
+        let db = app.cfg.router_db.clone();
+        if let Ok(v) = tokio::task::spawn_blocking(move || router_usage(&db)).await {
+            *app.real.lock().unwrap() = v;
+        }
+    }
+
+    {
+        // Usage comes from 9router's own database, so it also covers traffic that never
+        // touches this proxy (pi, opencode pointed straight at 9router).
+        let app = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(2000)).await;
+                let db = app.cfg.router_db.clone();
+                if let Ok(v) = tokio::task::spawn_blocking(move || router_usage(&db)).await {
+                    *app.real.lock().unwrap() = v;
+                }
+            }
+        });
+    }
+
+    {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut tick = 0u64;
+            loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                tick += 1;
+                app.persist();
+                if tick % 3 == 0 {
+                    let ip = egress_ip(&app).await;
+                    if !ip.is_empty() {
+                        *app.egress.lock().unwrap() = ip;
+                    }
+                }
+                if tick % 6 == 0 {
+                    refresh_warp(&app).await;
+                }
+
+            }
+        });
+    }
+
+    let router = Router::new()
+        .route("/api/state", get(state))
+        .route("/api/hop", post(api_hop))
+        .route("/api/warp", post(api_warp))
+        .route("/healthz", get(health))
+        .route("/v1/models", get(models))
+        .route("/models", get(models))
+        .route("/v1/chat/completions", post(chat))
+        .route("/chat/completions", post(chat))
+        .with_state(app.clone());
+
+    let addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = match TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            app.log(&format!("cannot bind {addr}: {e} - already running?"));
+            return;
+        }
+    };
+    axum::serve(listener, router).await.expect("server");
+}
+
+// ---------------------------------------------------------------- window mode
+
+mod gui {
+    use super::*;
+    use chrono::TimeZone;
+    use eframe::egui::{self, Align, Color32, CornerRadius, Frame, Layout, Margin, RichText, Stroke};
+    use std::os::windows::process::CommandExt;
+    use std::sync::mpsc::{Receiver, Sender};
+
+    const BG: Color32 = Color32::from_rgb(12, 14, 18);
+    const CARD: Color32 = Color32::from_rgb(20, 23, 29);
+    const CARD2: Color32 = Color32::from_rgb(26, 30, 38);
+    const BORDER: Color32 = Color32::from_rgb(34, 39, 47);
+    const TEXT: Color32 = Color32::from_rgb(232, 236, 242);
+    const DIM: Color32 = Color32::from_rgb(152, 162, 176);
+    const MUTE: Color32 = Color32::from_rgb(100, 109, 122);
+    const OK: Color32 = Color32::from_rgb(88, 214, 146);
+    const LIMIT: Color32 = Color32::from_rgb(242, 180, 78);
+    const FAIL: Color32 = Color32::from_rgb(240, 116, 108);
+    const ACCENT: Color32 = Color32::from_rgb(126, 174, 255);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Tab {
+        Live,
+        Usage,
+        Warp,
+    }
+
+    enum Cmd {
+        Hop,
+        StartProxy,
+        Warp(&'static str),
+    }
+
+    #[derive(Default)]
+    struct Shared {
+        state: Option<Value>,
+        err: String,
+        hop_busy: bool,
+        warp_step: String,
+    }
+
+    pub fn run() {
+        let cfg = load_config();
+        let base = format!("http://{}:{}", cfg.host, cfg.port);
+        let shared = Arc::new(Mutex::new(Shared::default()));
+        let (tx, rx) = std::sync::mpsc::channel::<Cmd>();
+        {
+            let base = base.clone();
+            let shared = shared.clone();
+            std::thread::spawn(move || poll(base, shared, rx));
+        }
+
+        let opts = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_inner_size([1180.0, 780.0])
+                .with_min_inner_size([980.0, 620.0])
+                .with_title("xyntate"),
+            ..Default::default()
+        };
+        let _ = eframe::run_native(
+            "xyntate",
+            opts,
+            Box::new(move |cc| {
+                fonts(&cc.egui_ctx);
+                theme(&cc.egui_ctx);
+                Ok(Box::new(Win { shared, tx, tab: Tab::Live }) as Box<dyn eframe::App>)
+            }),
+        );
+    }
+
+    /// Segoe UI for prose, Consolas for the tables. Both ship with Windows; a missing file
+    /// just leaves egui's built-in font in place.
+    fn fonts(ctx: &egui::Context) {
+        let mut defs = egui::FontDefinitions::default();
+        let mut ui = false;
+        let mut mono = false;
+        for (key, path) in [
+            ("segoe", "C:/Windows/Fonts/segoeui.ttf"),
+            ("segoe-sb", "C:/Windows/Fonts/seguisb.ttf"),
+            ("consola", "C:/Windows/Fonts/consola.ttf"),
+        ] {
+            let Ok(bytes) = std::fs::read(path) else { continue };
+            defs.font_data.insert(key.to_owned(), std::sync::Arc::new(egui::FontData::from_owned(bytes)));
+            if key == "consola" { mono = true } else { ui = true }
+        }
+        if ui {
+            defs.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "segoe".to_owned());
+        }
+        if mono {
+            defs.families.entry(egui::FontFamily::Monospace).or_default().insert(0, "consola".to_owned());
+        }
+        ctx.set_fonts(defs);
+    }
+
+    fn theme(ctx: &egui::Context) {
+        let mut v = egui::Visuals::dark();
+        v.panel_fill = BG;
+        v.window_fill = BG;
+        v.extreme_bg_color = Color32::from_rgb(10, 12, 15);
+        v.faint_bg_color = CARD;
+        v.override_text_color = Some(TEXT);
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        v.widgets.inactive.weak_bg_fill = Color32::from_rgb(28, 32, 39);
+        v.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 46, 55);
+        v.widgets.active.weak_bg_fill = Color32::from_rgb(52, 60, 71);
+        v.widgets.inactive.corner_radius = CornerRadius::same(8);
+        v.widgets.hovered.corner_radius = CornerRadius::same(8);
+        v.widgets.active.corner_radius = CornerRadius::same(8);
+        v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+        ctx.set_visuals(v);
+        ctx.all_styles_mut(|s| s.spacing.item_spacing = egui::vec2(8.0, 6.0));
+    }
+
+    /// Polls state five times a second. Rotations and installs run on their own thread, so
+    /// the window keeps ticking while WARP reconnects.
+    fn poll(base: String, shared: Arc<Mutex<Shared>>, rx: Receiver<Cmd>) {
+        let Ok(client) = reqwest::blocking::Client::builder().timeout(Duration::from_secs(5)).build() else {
+            return;
+        };
+        loop {
+            for cmd in rx.try_iter() {
+                match cmd {
+                    Cmd::Hop => {
+                        shared.lock().unwrap().hop_busy = true;
+                        let base = base.clone();
+                        let shared = shared.clone();
+                        let client = client.clone();
+                        std::thread::spawn(move || {
+                            let _ = client.post(format!("{base}/api/hop")).timeout(Duration::from_secs(150)).send();
+                            shared.lock().unwrap().hop_busy = false;
+                        });
+                    }
+                    Cmd::StartProxy => {
+                        if let Ok(exe) = std::env::current_exe() {
+                            let _ = std::process::Command::new(exe)
+                                .arg("--headless")
+                                .creation_flags(0x0800_0000)
+                                .spawn();
+                        }
+                    }
+                    Cmd::Warp(action) => {
+                        let base = base.clone();
+                        let shared = shared.clone();
+                        let client = client.clone();
+                        std::thread::spawn(move || {
+                            let body = serde_json::json!({ "action": action });
+                            let step = match client
+                                .post(format!("{base}/api/warp"))
+                                .json(&body)
+                                .timeout(Duration::from_secs(200))
+                                .send()
+                                .and_then(|r| r.json::<Value>())
+                            {
+                                Ok(v) => v.get("step").and_then(Value::as_str).unwrap_or("").to_string(),
+                                Err(e) => e.to_string(),
+                            };
+                            shared.lock().unwrap().warp_step = step;
+                        });
+                    }
+                }
+            }
+            match client.get(format!("{base}/api/state")).send().and_then(|r| r.json::<Value>()) {
+                Ok(v) => {
+                    let mut s = shared.lock().unwrap();
+                    s.state = Some(v);
+                    s.err.clear();
+                }
+                Err(e) => {
+                    let mut s = shared.lock().unwrap();
+                    s.state = None;
+                    s.err = e.to_string();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+
+    fn human(n: f64) -> String {
+        if n >= 1_000_000.0 {
+            format!("{:.1}M", n / 1_000_000.0)
+        } else if n >= 1_000.0 {
+            format!("{:.1}k", n / 1_000.0)
+        } else {
+            format!("{n:.0}")
+        }
+    }
+
+    /// How much of this ip's quota is spent. best is only what we have watched, so it is
+    /// shown as a floor ("~"), never as the provider's real cap.
+    fn burn_text(since: f64, best: f64, limit_at: f64) -> String {
+        if best > 0.0 {
+            format!("burned {} of ~{} · limit {} ago", human(since), human(best), ago(limit_at as i64))
+        } else if since > 0.0 {
+            format!("burned {} · no limit hit yet", human(since))
+        } else {
+            "untouched".into()
+        }
+    }
+
+    fn ago(t: i64) -> String {
+        if t <= 0 {
+            return "never".into();
+        }
+        let d = (now() - t).max(0);
+        if d < 60 {
+            format!("{d}s")
+        } else if d < 3600 {
+            format!("{}m", d / 60)
+        } else if d < 86_400 {
+            format!("{}h", d / 3600)
+        } else {
+            format!("{}d", d / 86_400)
+        }
+    }
+
+    fn clock(t: i64) -> String {
+        chrono::Local.timestamp_opt(t, 0).single().map(|d| d.format("%H:%M:%S").to_string()).unwrap_or_default()
+    }
+
+    fn num(v: &Value, key: &str) -> f64 {
+        v.get(key).and_then(Value::as_f64).unwrap_or(0.0)
+    }
+
+    fn short(s: &str, n: usize) -> String {
+        if s.chars().count() <= n {
+            s.to_string()
+        } else {
+            let mut t: String = s.chars().take(n.saturating_sub(1)).collect();
+            t.push('\u{2026}');
+            t
+        }
+    }
+
+    fn dur(secs: f64) -> String {
+        let d = secs.max(0.0) as i64;
+        if d < 60 {
+            format!("{d}s")
+        } else if d < 3600 {
+            format!("{}m", d / 60)
+        } else if d < 86400 {
+            format!("{}h {}m", d / 3600, (d % 3600) / 60)
+        } else {
+            format!("{}d {}h", d / 86400, (d % 86400) / 3600)
+        }
+    }
+
+    fn ip_short(ip: &str) -> String {
+        if ip.is_empty() {
+            return "no ip".into();
+        }
+        let parts: Vec<&str> = ip.split(':').filter(|p| !p.is_empty()).collect();
+        match (parts.first(), parts.last()) {
+            (Some(a), Some(b)) if parts.len() > 1 => format!("{a}\u{2026}{b}"),
+            _ => ip.to_string(),
+        }
+    }
+
+    fn card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+        Frame::NONE
+            .fill(CARD)
+            .stroke(Stroke::new(1.0, BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(14))
+            .show(ui, add)
+            .inner
+    }
+
+    fn cap(ui: &mut egui::Ui, text: &str) {
+        ui.label(RichText::new(text.to_uppercase()).size(10.0).color(MUTE));
+    }
+
+    fn pill(ui: &mut egui::Ui, text: &str, color: Color32) {
+        Frame::NONE
+            .fill(color.gamma_multiply(0.15))
+            .stroke(Stroke::new(1.0, color.gamma_multiply(0.35)))
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(Margin::symmetric(9, 3))
+            .show(ui, |ui| {
+                ui.label(RichText::new(text).size(11.5).color(color));
+            });
+    }
+
+    fn dot(ui: &mut egui::Ui, color: Color32, t: f32) {
+        let a = 0.30 + 0.70 * ((t * 2.4).sin() * 0.5 + 0.5);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 4.0, color.gamma_multiply(a));
+    }
+
+    fn bar(ui: &mut egui::Ui, frac: f32, color: Color32, width: f32) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 6.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, CornerRadius::same(3), color.gamma_multiply(0.18));
+        let mut filled = rect;
+        filled.set_width((width * frac.clamp(0.0, 1.0)).max(2.0));
+        ui.painter().rect_filled(filled, CornerRadius::same(3), color);
+    }
+
+    /// Fixed-size card: exact allocation, painted background, child ui for the text, so a
+    /// long caption can never stretch the row or shove the neighbours around.
+    fn stat_card(ui: &mut egui::Ui, width: f32, label: &str, value: String, color: Color32, sub: &str) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 78.0), egui::Sense::hover());
+        ui.painter()
+            .rect(rect, CornerRadius::same(12), CARD, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        let mut inner = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink(14.0))
+                .layout(Layout::top_down(Align::LEFT)),
+        );
+        inner.spacing_mut().item_spacing.y = 2.0;
+        inner.label(RichText::new(label.to_uppercase()).size(10.0).color(MUTE));
+        inner.label(RichText::new(value).size(22.0).strong().color(color));
+        inner.label(RichText::new(sub).size(10.5).color(MUTE));
+    }
+
+    fn row(ui: &mut egui::Ui, widths: &[f32], cells: Vec<(String, Color32, bool)>) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            for (i, (text, color, mono)) in cells.into_iter().enumerate() {
+                let w = widths.get(i).copied().unwrap_or(80.0);
+                ui.allocate_ui_with_layout(egui::vec2(w, 16.0), Layout::left_to_right(Align::Center), |ui| {
+                    let mut rt = RichText::new(text).size(12.5).color(color);
+                    if mono {
+                        rt = rt.monospace();
+                    }
+                    ui.label(rt);
+                });
+            }
+        });
+    }
+
+    struct Win {
+        shared: Arc<Mutex<Shared>>,
+        tx: Sender<Cmd>,
+        tab: Tab,
+    }
+
+    impl eframe::App for Win {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            let ctx = ui.ctx().clone();
+            ctx.request_repaint_after(Duration::from_millis(200));
+            let time = ctx.input(|i| i.time) as f32;
+            let (state, err, hop_busy, warp_step) = {
+                let s = self.shared.lock().unwrap();
+                (s.state.clone(), s.err.clone(), s.hop_busy, s.warp_step.clone())
+            };
+            let tx = self.tx.clone();
+
+            let st = state.as_ref().and_then(|v| v.get("stats").cloned()).unwrap_or(Value::Null);
+            let hop = state.as_ref().and_then(|v| v.get("hop").cloned()).unwrap_or(Value::Null);
+            let requests = num(&st, "requests");
+            let rate = if requests > 0.0 { num(&st, "ok") / requests * 100.0 } else { 0.0 };
+            let hop_running = hop_busy || hop.get("running").and_then(Value::as_bool).unwrap_or(false);
+            let hop_started = hop.get("started").and_then(Value::as_i64).unwrap_or(0);
+            let hop_elapsed = if hop_running && hop_started > 0 { (now() - hop_started).max(0) } else { 0 };
+
+            egui::Panel::top("head").show(ui, |ui| {
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    dot(ui, if state.is_some() { OK } else { FAIL }, time);
+                    ui.label(RichText::new("xyntate").size(19.0).strong().color(TEXT));
+                    ui.label(RichText::new("failover proxy").size(10.5).color(MUTE));
+                    ui.add_space(16.0);
+                    for (tab, name) in [(Tab::Live, "Live"), (Tab::Usage, "Usage"), (Tab::Warp, "Cloudflare")] {
+                        let on = self.tab == tab;
+                        let text = RichText::new(name).size(13.0).color(if on { TEXT } else { MUTE });
+                        let r = ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(Stroke::NONE));
+                        if r.clicked() {
+                            self.tab = tab;
+                        }
+                        if r.hovered() {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                        }
+                        if on {
+                            ui.painter().rect_filled(
+                                egui::Rect::from_min_max(
+                                    egui::pos2(r.rect.left() + 2.0, r.rect.bottom() - 1.0),
+                                    egui::pos2(r.rect.right() - 2.0, r.rect.bottom()),
+                                ),
+                                CornerRadius::same(1),
+                                ACCENT,
+                            );
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        let label = if hop_running { format!("Rotating… {hop_elapsed}s") } else { "Rotate IP".to_string() };
+                        let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(BG))
+                            .fill(if hop_running { ACCENT.gamma_multiply(0.45) } else { ACCENT })
+                            .stroke(Stroke::NONE);
+                        if ui.add_enabled(!hop_running, btn).clicked() {
+                            let _ = tx.send(Cmd::Hop);
+                        }
+                        if !err.is_empty() && ui.button("Start proxy").clicked() {
+                            let _ = tx.send(Cmd::StartProxy);
+                        }
+                        if hop_running {
+                            let step = hop.get("step").and_then(Value::as_str).unwrap_or("starting");
+                            ui.label(RichText::new(short(step, 34)).size(11.5).color(LIMIT));
+                        } else if let Some(v) = &state {
+                            let ip = v.get("egress").and_then(Value::as_str).unwrap_or("");
+                            let warp = v.get("warp").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+                            let on = warp.contains("connected");
+                            pill(ui, if on { "warp on" } else { "warp off" }, if on { OK } else { FAIL });
+                            pill(ui, &ip_short(ip), ACCENT);
+                        } else {
+                            pill(ui, "proxy offline", FAIL);
+                        }
+                    });
+                });
+                if !err.is_empty() {
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new(format!("proxy offline — {}", short(&err, 90))).size(11.5).color(FAIL));
+                    });
+                }
+                if hop_running {
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.add_space(12.0);
+                        let frac = (hop_elapsed as f32 / 70.0).clamp(0.02, 1.0);
+                        bar(ui, frac, LIMIT, ui.available_width() - 12.0);
+                    });
+                }
+                ui.add_space(10.0);
+            });
+
+            egui::Panel::top("stats").show(ui, |ui| {
+                let w = ((ui.available_width() - 60.0) / 4.0).max(150.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    let r = ctx.animate_value_with_time(egui::Id::unique("n_req"), requests as f32, 0.4);
+                    let l = ctx.animate_value_with_time(egui::Id::unique("n_lim"), num(&st, "limits") as f32, 0.4);
+                    let h = ctx.animate_value_with_time(egui::Id::unique("n_hop"), num(&st, "hops") as f32, 0.4);
+                    let pin = ctx.animate_value_with_time(egui::Id::unique("n_in"), num(&st, "prompt") as f32, 0.4);
+                    let pout = ctx.animate_value_with_time(egui::Id::unique("n_out"), num(&st, "completion") as f32, 0.4);
+                    stat_card(ui, w, "requests", human(r as f64), TEXT, &format!("{:.0}% answered", rate));
+                    stat_card(ui, w, "limits dodged", human(l as f64), LIMIT, "switched model, retried");
+                    stat_card(ui, w, "ip hops", human(h as f64), ACCENT, "cloudflare warp");
+                    stat_card(ui, w, "tokens", format!("{} → {}", human(pin as f64), human(pout as f64)), OK, "in → out");
+                });
+                ui.add_space(12.0);
+            });
+
+            egui::Panel::bottom("foot").exact_size(24.0).show(ui, |ui| {
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("127.0.0.1:20129").monospace().size(10.5).color(MUTE));
+                    ui.label(RichText::new("·").size(10.5).color(MUTE));
+                    ui.label(RichText::new(format!("pool {} models", state.as_ref().and_then(|v| v.get("pool")).and_then(Value::as_array).map(|a| a.len()).unwrap_or(0))).size(10.5).color(MUTE));
+                    ui.label(RichText::new("·").size(10.5).color(MUTE));
+                    ui.label(RichText::new(if hop_running { "rotating ip…".to_string() } else { format!("last {}", ago(state.as_ref().and_then(|v| v.get("lastHop").and_then(|h| h.get("at")).and_then(Value::as_i64)).unwrap_or(0))) }).size(10.5).color(if hop_running { LIMIT } else { MUTE }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        let up = state.as_ref().map(|v| num(v, "uptime")).unwrap_or(0.0);
+                        ui.label(RichText::new(format!("up {}", dur(up))).size(10.5).color(MUTE));
+                    });
+                });
+            });
+
+            match self.tab {
+                Tab::Live => {
+                    if let Some(v) = &state {
+                        egui::Panel::right("side").exact_size(330.0).show(ui, |ui| {
+                            ui.add_space(10.0);
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.vertical(|ui| {
+                                    ui.set_width(296.0);
+                                    router_feed(ui, v, time);
+                                    ui.add_space(10.0);
+                                    ip_cards(ui, v);
+                                });
+                            });
+                        });
+                    }
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        traffic(ui, &state, time);
+                    });
+                }
+                Tab::Usage => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        usage(ui, &state, time);
+                    });
+                }
+                Tab::Warp => {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        warp(ui, &state, &tx, &warp_step, time);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Live rows straight out of 9router's database, so traffic that never touches the
+    /// proxy (pi, a direct opencode) still shows up here within two seconds.
+    fn router_feed(ui: &mut egui::Ui, v: &Value, _time: f32) {
+        cap(ui, "9router usage · live");
+        ui.add_space(4.0);
+        card(ui, |ui| {
+            let router = v.get("router").cloned().unwrap_or(Value::Null);
+            if let Some(e) = router.get("error").and_then(Value::as_str) {
+                ui.label(RichText::new(short(e, 40)).size(11.5).color(FAIL));
+                return;
+            }
+            let t = router.get("totals").cloned().unwrap_or(Value::Null);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(human(num(&t, "requests"))).size(19.0).strong());
+                ui.label(RichText::new("req / 24h").size(11.0).color(MUTE));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(format!("${:.4}", num(&t, "cost"))).size(13.0).color(OK));
+                });
+            });
+            ui.label(
+                RichText::new(format!("{} in / {} out", human(num(&t, "prompt")), human(num(&t, "completion"))))
+                    .size(11.0)
+                    .color(DIM),
+            );
+            ui.add_space(8.0);
+            let recent = router.get("recent").and_then(Value::as_array).cloned().unwrap_or_default();
+            if recent.is_empty() {
+                ui.label(RichText::new("no usage rows yet").size(11.5).color(MUTE));
+            }
+            for (i, r) in recent.iter().take(7).enumerate() {
+                let at = r.get("at").and_then(Value::as_i64).unwrap_or(0);
+                let model = r.get("model").and_then(Value::as_str).unwrap_or("");
+                let fresh = i == 0 && now() - at < 3;
+                let color = if fresh { OK } else { DIM };
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(ago(at)).size(10.5).color(MUTE));
+                    ui.label(RichText::new(short(model, 24)).size(11.0).color(color));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}→{}",
+                                format!("${:.4}", num(r, "cost")),
+                                human(num(r, "prompt")),
+                                human(num(r, "completion"))
+                            ))
+                            .size(10.5)
+                            .color(MUTE),
+                        );
+                    });
+                });
+            }
+        });
+    }
+
+    fn ip_cards(ui: &mut egui::Ui, v: &Value) {
+        cap(ui, "usage per ip");
+        ui.add_space(4.0);
+        card(ui, |ui| {
+            let mut ips: Vec<&Value> = v.get("ips").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+            ips.sort_by_key(|x| -(num(x, "requests") as i64));
+            let cur = v.get("egress").and_then(Value::as_str).unwrap_or("");
+            if ips.is_empty() {
+                ui.label(RichText::new("no traffic yet").size(12.0).color(MUTE));
+            }
+            for ip in ips.iter().take(4) {
+                let addr = ip.get("ip").and_then(Value::as_str).unwrap_or("");
+                let here = !cur.is_empty() && addr == cur;
+                ui.horizontal(|ui| {
+                    if here {
+                        dot(ui, ACCENT, 0.0);
+                    }
+                    ui.label(RichText::new(ip_short(addr)).monospace().size(12.0).color(if here { ACCENT } else { TEXT }));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{} tok", human(num(ip, "prompt") + num(ip, "completion"))))
+                                .size(11.0)
+                                .color(MUTE),
+                        );
+                    });
+                });
+                ui.label(
+                    RichText::new(format!(
+                        "{} req · {} limit · {} hop · last {} ago",
+                        human(num(ip, "requests")),
+                        human(num(ip, "limits")),
+                        human(num(ip, "hops")),
+                        ago(ip.get("last").and_then(Value::as_i64).unwrap_or(0))
+                    ))
+                    .size(11.0)
+                    .color(DIM),
+                );
+                let since = num(ip, "sinceLimit");
+                let best = num(ip, "bestBurn");
+                let used = if best > 0.0 { (since / best) as f32 } else { 0.0 };
+                ui.add_space(3.0);
+                bar(ui, used.min(1.0), if used >= 0.99 { LIMIT } else { OK }, 250.0);
+                ui.label(RichText::new(burn_text(since, best, num(ip, "limitAt"))).size(10.5).color(MUTE));
+                ui.add_space(6.0);
+            }
+        });
+    }
+
+    fn traffic(ui: &mut egui::Ui, state: &Option<Value>, _time: f32) {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new("LIVE TRAFFIC").size(11.0).strong().color(TEXT));
+            ui.label(RichText::new("through the proxy · newest first").size(11.0).color(MUTE));
+        });
+        ui.add_space(6.0);
+
+        let widths = [62.0f32, 196.0, 54.0, 54.0, 70.0, 52.0, 44.0];
+        let head = vec![
+            ("time".to_string(), MUTE, false),
+            ("model".to_string(), MUTE, false),
+            ("in".to_string(), MUTE, false),
+            ("out".to_string(), MUTE, false),
+            ("result".to_string(), MUTE, false),
+            ("took".to_string(), MUTE, false),
+            ("ago".to_string(), MUTE, false),
+        ];
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            row(ui, &widths, head);
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.separator();
+        });
+        ui.add_space(2.0);
+
+        let events = state.as_ref().and_then(|v| v.get("events")).and_then(Value::as_array).cloned().unwrap_or_default();
+        if events.is_empty() {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("waiting for traffic — send a prompt").size(12.5).color(MUTE));
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            for (i, e) in events.iter().enumerate() {
+                let kind = e.get("kind").and_then(Value::as_str).unwrap_or("ok");
+                let (color, status) = match kind {
+                    "limit" => (LIMIT, "limit"),
+                    "fail" => (FAIL, "failed"),
+                    _ => (OK, "ok"),
+                };
+                let t = e.get("t").and_then(Value::as_i64).unwrap_or(0);
+                let age = (now() - t).max(0);
+                let tint = if age < 2 {
+                    color.gamma_multiply(0.20)
+                } else if age < 6 {
+                    color.gamma_multiply(0.09)
+                } else if i % 2 == 1 {
+                    Color32::from_rgb(24, 27, 33)
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let model = e.get("model").and_then(Value::as_str).unwrap_or("");
+                let note = e.get("note").and_then(Value::as_str).unwrap_or("");
+                let model_cell = if note.is_empty() { short(model, 30) } else { format!("{} · {}", short(model, 22), short(note, 8)) };
+                let cells = vec![
+                    (clock(t), MUTE, true),
+                    (model_cell, TEXT, true),
+                    (human(num(e, "prompt")), DIM, false),
+                    (human(num(e, "completion")), DIM, false),
+                    (status.to_string(), color, false),
+                    (format!("{:.1}s", num(e, "ms") / 1000.0), MUTE, false),
+                    (ago(t), MUTE, false),
+                ];
+                Frame::NONE
+                    .fill(tint)
+                    .corner_radius(CornerRadius::same(7))
+                    .inner_margin(Margin::symmetric(10, 4))
+                    .show(ui, |ui| {
+                        row(ui, &widths, cells);
+                    });
+            }
+        });
+    }
+
+    fn usage(ui: &mut egui::Ui, state: &Option<Value>, time: f32) {
+        let Some(v) = state else {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("proxy offline").size(13.0).color(FAIL));
+            });
+            return;
+        };
+        let router = v.get("router").cloned().unwrap_or(Value::Null);
+        let t = router.get("totals").cloned().unwrap_or(Value::Null);
+
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new("INFO USAGE").size(11.0).strong());
+            ui.label(RichText::new("9router database · rolling 24h").size(11.0).color(MUTE));
+            dot(ui, OK, time);
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            let w = ((ui.available_width() - 48.0) / 3.0).max(150.0);
+            ui.spacing_mut().item_spacing.x = 12.0;
+            stat_card(ui, w, "requests 24h", human(num(&t, "requests")), TEXT, "every provider 9router saw");
+            stat_card(ui, w, "tokens 24h", format!("{} → {}", human(num(&t, "prompt")), human(num(&t, "completion"))), OK, "in → out");
+            stat_card(ui, w, "cost 24h", format!("${:.4}", num(&t, "cost")), ACCENT, "9router accounting");
+        });
+        ui.add_space(12.0);
+
+        let full = ui.available_width() - 24.0;
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.set_width(full * 0.56);
+                cap(ui, "quota burn · per ip");
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    ui.label(RichText::new("answers an ip served before it hit a limit again — ~ is the most we have watched, not the provider's cap").size(10.5).color(MUTE));
+                    ui.add_space(6.0);
+                    let mut ips: Vec<&Value> = v.get("ips").and_then(Value::as_array).map(|a| a.iter().collect()).unwrap_or_default();
+                    ips.sort_by_key(|x| -(num(x, "limitAt") as i64));
+                    if ips.is_empty() {
+                        ui.label(RichText::new("no traffic yet").size(12.0).color(MUTE));
+                    }
+                    for ip in ips.iter().take(6) {
+                        let addr = ip.get("ip").and_then(Value::as_str).unwrap_or("");
+                        let since = num(ip, "sinceLimit");
+                        let best = num(ip, "bestBurn");
+                        let used = if best > 0.0 { (since / best) as f32 } else { 0.0 };
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(ip_short(addr)).monospace().size(11.5).color(TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(burn_text(since, best, num(ip, "limitAt"))).size(10.5).color(if used >= 0.99 { LIMIT } else { MUTE }));
+                            });
+                        });
+                        bar(ui, used.min(1.0), if used >= 0.99 { LIMIT } else { OK }, 340.0);
+                        let lm = ip.get("limitModel").and_then(Value::as_str).unwrap_or("");
+                        let hit = num(ip, "limitAt");
+                        let tail = if hit > 0.0 {
+                            format!(" · last limit {} ago · {}", ago(hit as i64), short(lm, 30))
+                        } else {
+                            String::new()
+                        };
+                        ui.label(
+                            RichText::new(format!(
+                                "{} req · {} limit · {} hop{}",
+                                human(num(ip, "requests")),
+                                human(num(ip, "limits")),
+                                human(num(ip, "hops")),
+                                tail
+                            ))
+                            .size(10.0)
+                            .color(MUTE),
+                        );
+                        ui.add_space(5.0);
+                    }
+                });
+                ui.add_space(10.0);
+                cap(ui, "by model · 24h");
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    let models = router.get("byModel").and_then(Value::as_array).cloned().unwrap_or_default();
+                    if models.is_empty() {
+                        ui.label(RichText::new("no usage yet").size(12.0).color(MUTE));
+                    }
+                    let max = models.iter().map(|m| num(m, "requests")).fold(1.0, f64::max) as f32;
+                    let widths = [150.0f32, 46.0, 56.0, 56.0, 60.0];
+                    row(ui, &widths, vec![("model".into(), MUTE, false), ("req".into(), MUTE, false), ("in".into(), MUTE, false), ("out".into(), MUTE, false), ("cost".into(), MUTE, false)]);
+                    ui.add_space(2.0);
+                    for m in models.iter().take(9) {
+                        let name = m.get("model").and_then(Value::as_str).unwrap_or("");
+                        let reqs = num(m, "requests");
+                        let color = if m.get("provider").and_then(Value::as_str) == Some("opencode") { ACCENT } else { OK };
+                        row(
+                            ui,
+                            &widths,
+                            vec![
+                                (short(name, 26), TEXT, false),
+                                (human(reqs), DIM, false),
+                                (human(num(m, "prompt")), DIM, false),
+                                (human(num(m, "completion")), DIM, false),
+                                (format!("${:.4}", num(m, "cost")), MUTE, false),
+                            ],
+                        );
+                        bar(ui, reqs as f32 / max, color, 340.0);
+                        ui.add_space(4.0);
+                    }
+                });
+                ui.add_space(10.0);
+                cap(ui, "last 7 days");
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    let daily = router.get("daily").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let max = daily.iter().map(|d| num(d, "requests")).fold(1.0, f64::max) as f32;
+                    for d in daily.iter().rev() {
+                        let day = d.get("date").and_then(Value::as_str).unwrap_or("");
+                        let reqs = num(d, "requests");
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(day).size(11.0).color(DIM));
+                            ui.label(RichText::new(human(reqs)).size(11.0).color(TEXT));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(format!("${:.4}", num(d, "cost"))).size(10.5).color(MUTE));
+                            });
+                        });
+                        bar(ui, reqs as f32 / max, ACCENT, 300.0);
+                        ui.add_space(3.0);
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.set_width(full * 0.40);
+                cap(ui, "latest requests · live");
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    let recent = router.get("recent").and_then(Value::as_array).cloned().unwrap_or_default();
+                    if recent.is_empty() {
+                        ui.label(RichText::new("no usage rows yet").size(12.0).color(MUTE));
+                    }
+                    let widths = [52.0f32, 140.0, 46.0, 46.0, 54.0, 40.0];
+                    row(ui, &widths, vec![("time".into(), MUTE, false), ("model".into(), MUTE, false), ("in".into(), MUTE, false), ("out".into(), MUTE, false), ("cost".into(), MUTE, false), ("ago".into(), MUTE, false)]);
+                    ui.add_space(2.0);
+                    for (i, r) in recent.iter().take(18).enumerate() {
+                        let at = r.get("at").and_then(Value::as_i64).unwrap_or(0);
+                        let fresh = i == 0 && now() - at < 3;
+                        let model = r.get("model").and_then(Value::as_str).unwrap_or("");
+                        let prov = r.get("provider").and_then(Value::as_str).unwrap_or("");
+                        row(
+                            ui,
+                            &widths,
+                            vec![
+                                (clock(at), MUTE, true),
+                                (short(model, 22), if fresh { OK } else { TEXT }, true),
+                                (human(num(r, "prompt")), DIM, false),
+                                (human(num(r, "completion")), DIM, false),
+                                (format!("${:.4}", num(r, "cost")), MUTE, false),
+                                (ago(at), MUTE, false),
+                            ],
+                        );
+                        if !prov.is_empty() {
+                            ui.label(RichText::new(prov).size(9.5).color(MUTE));
+                        }
+                        ui.add_space(2.0);
+                    }
+                });
+            });
+        });
+        });
+    }
+
+    fn warp(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32) {
+        let Some(v) = state else {
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                ui.add_space(12.0);
+                ui.label(RichText::new("proxy offline — start it from the header").size(13.0).color(FAIL));
+            });
+            return;
+        };
+        let installed = v.get("warpInstalled").and_then(Value::as_bool).unwrap_or(false);
+        let cli = v.get("warpCli").and_then(Value::as_str).unwrap_or("");
+        let status = v.get("warp").and_then(Value::as_str).unwrap_or("unknown").to_string();
+        let ip = v.get("egress").and_then(Value::as_str).unwrap_or("");
+        let job = v.get("warpJob").cloned().unwrap_or(Value::Null);
+        let installing = job.get("running").and_then(Value::as_bool).unwrap_or(false);
+        let job_step = job.get("step").and_then(Value::as_str).unwrap_or("");
+        let on = status.to_ascii_lowercase().contains("connected");
+
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.label(RichText::new("CLOUDFLARE WARP").size(11.0).strong());
+            dot(ui, if on { OK } else { FAIL }, time);
+        });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.set_width(420.0);
+                card(ui, |ui| {
+                    ui.label(RichText::new(if on { "connected" } else { "not connected" }).size(20.0).strong().color(if on { OK } else { FAIL }));
+                    ui.label(RichText::new(&status).size(11.5).color(DIM));
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("exit ip  {}", if ip.is_empty() { "unknown" } else { ip })).monospace().size(12.0).color(ACCENT));
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(installed && !on, egui::Button::new("Connect")).clicked() {
+                            let _ = tx.send(Cmd::Warp("connect"));
+                        }
+                        if ui.add_enabled(installed && on, egui::Button::new("Disconnect")).clicked() {
+                            let _ = tx.send(Cmd::Warp("disconnect"));
+                        }
+                        if ui.add_enabled(installed, egui::Button::new("Rotate IP")).clicked() {
+                            let _ = tx.send(Cmd::Warp("rotate"));
+                        }
+                        if ui.add_enabled(installed, egui::Button::new("Refresh")).clicked() {
+                            let _ = tx.send(Cmd::Warp("status"));
+                        }
+                    });
+                    if !step.is_empty() {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new(short(step, 70)).size(11.0).color(DIM));
+                    }
+                });
+
+                ui.add_space(10.0);
+                {
+                    cap(ui, "client");
+                    ui.add_space(4.0);
+                    card(ui, |ui| {
+                        if installing {
+                            ui.label(RichText::new("installing cloudflare warp").size(14.0).strong().color(LIMIT));
+                            ui.label(RichText::new(short(job_step, 70)).size(11.5).color(DIM));
+                            bar(ui, 0.5, LIMIT, 380.0);
+                        } else if installed {
+                            ui.label(RichText::new("cloudflare warp detected").size(14.0).strong().color(OK));
+                            ui.label(RichText::new(short(cli, 70)).monospace().size(11.0).color(MUTE));
+                        } else {
+                            ui.label(RichText::new("cloudflare warp is not installed").size(14.0).strong().color(FAIL));
+                            ui.label(RichText::new("the proxy needs it for ip rotation").size(11.5).color(DIM));
+                            ui.add_space(8.0);
+                            if ui.button("Download & install").clicked() {
+                                let _ = tx.send(Cmd::Warp("install"));
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                cap(ui, "model pool");
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    for m in v.get("pool").and_then(Value::as_array).map(|a| a.iter()).into_iter().flatten() {
+                        ui.label(RichText::new(short(m.as_str().unwrap_or(""), 44)).monospace().size(11.5).color(DIM));
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.set_width(340.0);
+                cap(ui, "proxy");
+                ui.add_space(4.0);
+                card(ui, |ui| {
+                    let cfg = v.get("config").cloned().unwrap_or(Value::Null);
+                    for (k, val) in [
+                        ("upstream", cfg.get("upstream").and_then(Value::as_str).unwrap_or("").to_string()),
+                        ("max hops", cfg.get("maxHops").map(|x| x.to_string()).unwrap_or_default()),
+                        ("hop gap", format!("{}s", cfg.get("hopGapMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0)),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).size(11.0).color(MUTE));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(RichText::new(val).size(11.0).color(DIM));
+                            });
+                        });
+                    }
+                });
+            });
+        });
+    }
+}
+
+// ---------------------------------------------------------------- main
+
+fn main() {
+    let headless = std::env::args().any(|a| a == "--headless");
+    if headless {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        rt.block_on(serve());
+    } else {
+        gui::run();
+    }
+}
