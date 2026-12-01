@@ -2115,6 +2115,21 @@ mod gui {
                                 }
                             } else if !busy.is_empty() {
                                 ui.label(RichText::new(format!("update {busy}")).size(11.0).color(LIMIT));
+                            } else {
+                                // Say something even when there is nothing to install, so the
+                                // header never looks like the check is missing.
+                                let err = u.get("error").and_then(Value::as_str).unwrap_or("");
+                                let latest = u.get("latest").and_then(Value::as_str).unwrap_or("");
+                                let checked = u.get("checked").and_then(Value::as_i64).unwrap_or(0);
+                                if !err.is_empty() {
+                                    ui.label(RichText::new("update check failed").size(11.0).color(FAIL))
+                                        .on_hover_text(short(err, 160));
+                                } else if checked == 0 {
+                                    ui.label(RichText::new("checking for updates…").size(11.0).color(MUTE));
+                                } else {
+                                    ui.label(RichText::new(format!("up to date · {latest}")).size(11.0).color(OK))
+                                        .on_hover_text(format!("newest release is {latest}, checked {} ago", ago(checked)));
+                                }
                             }
                             let ver = state.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).unwrap_or(env!("CARGO_PKG_VERSION"));
                             pill(ui, &format!("v{ver}"), MUTE);
