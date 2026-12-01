@@ -43,11 +43,13 @@ So a hop rotates up to `hopTries` times and only accepts an exit that is
 
 - a different /64 than the one it started from, and
 - not in `burned.json` (every exit that answered a real limit here today), and
-- not in openhop's Turbo list (`turboFile`), which published, as day-salted hashes, the exits
-  that already hit the same wall on other machines today.
+- not in the shared spent list, which publishes, as day-salted hashes, the exits that already
+  hit the same wall today. That list is read from openhop's cache (`turboFile`) when the file
+  exists, and otherwise asked from the service named by `turboUrl` every 10 minutes — so
+  xyntate does not need openhop installed. Set `turboUrl` to `""` to stay entirely local.
 
 Both ledgers expire at 01:05 UTC, when opencode's free budget starts over. The Cloudflare tab
-shows how many exits are spent today.
+shows how many exits are spent today and how many rows the shared list has.
 
 ## Window
 
@@ -82,7 +84,8 @@ observed before one (`~N`).
 | `forceModel` | true = every request uses the pool, false = attempt 0 keeps the caller's model |
 | `maxHops` | limit retries before giving up |
 | `hopTries` | rotations per hop while the /64 is spent or unchanged (6) |
-| `turboFile` | openhop Turbo list to skip globally spent exits; ignored when missing |
+| `turboFile` | openhop's cached Turbo list, used when present; ignored when missing |
+| `turboUrl` | service the shared spent list is fetched from (`https://openhop.cfd`); `""` = local only |
 | `hopGapMs` | minimum spacing between automatic rotations |
 | `warpCli` | warp-cli.exe path |
 | `egressUrl` | plain-http url used to read the current exit ip (the binary has no TLS stack) |

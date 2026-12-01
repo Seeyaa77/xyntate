@@ -59,6 +59,10 @@ struct Config {
     /// openhop's Turbo list: salted hashes of the exits already spent today, shared by its users.
     #[serde(default = "d_turbo")]
     turbo_file: String,
+    /// The service that list comes from: asked directly when the file above is missing, so
+    /// the skip list works on a machine that never installed openhop. Empty = local file only.
+    #[serde(default = "d_turbo_url")]
+    turbo_url: String,
     #[serde(default = "d_gap")]
     hop_gap_ms: u64,
     #[serde(default = "d_warp")]
@@ -75,6 +79,7 @@ fn d_true() -> bool { true }
 fn d_max_hops() -> u32 { 4 }
 fn d_tries() -> u32 { 6 }
 fn d_turbo() -> String { "C:/Users/fakeg/AppData/Local/openhop/guard/turbo.json".into() }
+fn d_turbo_url() -> String { "https://openhop.cfd".into() }
 fn d_gap() -> u64 { 15000 }
 fn d_warp() -> String { "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe".into() }
 fn d_egress() -> String { "http://cloudflare.com/cdn-cgi/trace".into() }
@@ -214,6 +219,8 @@ struct App {
     burned_path: String,
     /// (loaded at, day, hashes) for openhop's Turbo list, refreshed once a minute.
     turbo: Mutex<(i64, String, HashSet<String>)>,
+    /// The same list pulled straight from the service, refreshed in the background.
+    turbo_remote: Mutex<(String, HashSet<String>)>,
 }
 
 fn log_line(path: &str, msg: &str) {
@@ -316,7 +323,13 @@ impl App {
                 return c.2.clone();
             }
         }
-        let set = load_turbo(&self.cfg.turbo_file, &day);
+        let mut set = load_turbo(&self.cfg.turbo_file, &day);
+        {
+            let r = self.turbo_remote.lock().unwrap();
+            if r.0 == day {
+                set.extend(r.1.iter().cloned());
+            }
+        }
         let mut c = self.turbo.lock().unwrap();
         c.0 = now();
         c.1 = day;
@@ -502,6 +515,29 @@ fn load_turbo(path: &str, day: &str) -> HashSet<String> {
     for (hash, row) in entries {
         if row.get(0).and_then(Value::as_str) == Some(day) && hash.len() == 16 {
             set.insert(hash.clone());
+        }
+    }
+    set
+}
+
+/// Ask openhop.cfd for the shared list itself. Turbo's own client keeps it in the file above;
+/// a machine without openhop asks the service and gets the same hashed /64s.
+fn fetch_turbo(url: &str, day: &str) -> HashSet<String> {
+    #[cfg(windows)]
+    use std::os::windows::process::CommandExt;
+    let mut set = HashSet::new();
+    let full = format!("{}/api/turbo/list?since=0", url.trim_end_matches('/'));
+    let out = std::process::Command::new("curl.exe")
+        .args(["-s", "-m", "20", "-A", "openhop/4.0", "-H", "Accept: application/json", &full])
+        .creation_flags(0x0800_0000)
+        .output();
+    let Ok(out) = out else { return set };
+    let Ok(v) = serde_json::from_slice::<Value>(&out.stdout) else { return set };
+    let Some(rows) = v.get("entries").and_then(Value::as_array) else { return set };
+    for row in rows {
+        let Some(k) = row.get(0).and_then(Value::as_str) else { continue };
+        if k.len() == 16 && row.get(1).and_then(Value::as_str) == Some(day) {
+            set.insert(k.to_string());
         }
     }
     set
@@ -857,6 +893,7 @@ async fn state(State(app): State<Arc<App>>) -> Response {
         "warpCli": app.warp_bin(),
         "warpJob": app.warp_job.lock().unwrap().clone(),
         "burned": app.burned_count(),
+        "turbo": app.turbo_remote.lock().unwrap().1.len(),
         "config": {
             "upstream": app.cfg.upstream,
             "maxHops": app.cfg.max_hops,
@@ -1169,6 +1206,7 @@ async fn serve() {
         burned: Mutex::new(App::load_burned(&burned_path)),
         burned_path,
         turbo: Mutex::new((0, String::new(), HashSet::new())),
+        turbo_remote: Mutex::new((String::new(), HashSet::new())),
     });
 
     *app.egress.lock().unwrap() = egress_ip(&app).await;
@@ -1197,6 +1235,29 @@ async fn serve() {
                 if let Ok(v) = tokio::task::spawn_blocking(move || router_usage(&db)).await {
                     *app.real.lock().unwrap() = v;
                 }
+            }
+        });
+    }
+
+    {
+        // The shared spent list, straight from the service: no openhop install needed.
+        let app = app.clone();
+        tokio::spawn(async move {
+            let mut last = usize::MAX;
+            loop {
+                let url = app.cfg.turbo_url.trim_end_matches('/').to_string();
+                if !url.is_empty() {
+                    let day = utc_day();
+                    let d = day.clone();
+                    let set = tokio::task::spawn_blocking(move || fetch_turbo(&url, &d)).await.unwrap_or_default();
+                    let n = set.len();
+                    if n > 0 && n != last {
+                        last = n;
+                        app.log(&format!("TURBO {n} spent exits in the shared list"));
+                    }
+                    *app.turbo_remote.lock().unwrap() = (day, set);
+                }
+                tokio::time::sleep(Duration::from_secs(600)).await;
             }
         });
     }
@@ -2364,6 +2425,7 @@ mod gui {
                         ("hop gap", format!("{}s", cfg.get("hopGapMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0)),
                         ("rotations per hop", cfg.get("hopTries").map(|x| x.to_string()).unwrap_or_default()),
                         ("spent exits today", v.get("burned").map(|x| x.to_string()).unwrap_or_default()),
+                        ("shared spent list", v.get("turbo").map(|x| x.to_string()).unwrap_or_default()),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(11.0).color(MUTE));
