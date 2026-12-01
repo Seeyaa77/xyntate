@@ -133,6 +133,8 @@ every `v*` tag.
 ```
 crate/                  rust source (Cargo.toml, src/main.rs)
 scripts/                build.bat, start.bat, start-hidden.vbs, install-autostart.bat
+installer/              xyntate.iss, the Inno Setup script for the one-file setup
+assets/                 icon and logo
 .github/workflows/      release build for windows
 config.example.json     template
 ```
