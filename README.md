@@ -26,12 +26,28 @@ Point your client at `http://127.0.0.1:20129/v1` with your 9router api key.
 
 1. The reply is classified. 429/402 or rate-limit/quota text = limit. "not licensed",
    "invalid api key", "deprecated", "model is unavailable" = hard failure, returned as-is.
-2. On a limit: **rotate the WARP exit ip, then retry the same model.** The cap is per ip, so a
-   fresh ip usually serves the same model again.
+2. On a limit: **rotate the WARP exit, then retry the same model.** The cap is per exit, so a
+   fresh exit usually serves the same model again.
 3. If 9router answered in under 400 ms it replayed its own cached failure for that
    (connection, model) pair — the cache, not the ip, is the blocker — so that retry moves to the
    next model in the pool instead.
 4. After `maxHops` attempts the limit is passed to the caller.
+
+## Why a rotation alone sometimes changes nothing
+
+The free wall is counted per IPv6 **/64**, and the low 64 bits of a WARP address vary between
+connections anyway. Cloudflare hands out /64s that are already spent for today, so "rotate once"
+lands on a spent block and the limit looks unchanged.
+
+So a hop rotates up to `hopTries` times and only accepts an exit that is
+
+- a different /64 than the one it started from, and
+- not in `burned.json` (every exit that answered a real limit here today), and
+- not in openhop's Turbo list (`turboFile`), which published, as day-salted hashes, the exits
+  that already hit the same wall on other machines today.
+
+Both ledgers expire at 01:05 UTC, when opencode's free budget starts over. The Cloudflare tab
+shows how many exits are spent today.
 
 ## Window
 
@@ -59,12 +75,14 @@ observed before one (`~N`).
 | `models` | pool used for retries, in order |
 | `forceModel` | true = every request uses the pool, false = attempt 0 keeps the caller's model |
 | `maxHops` | limit retries before giving up |
+| `hopTries` | rotations per hop while the /64 is spent or unchanged (6) |
+| `turboFile` | openhop Turbo list to skip globally spent exits; ignored when missing |
 | `hopGapMs` | minimum spacing between automatic rotations |
 | `warpCli` | warp-cli.exe path |
 | `egressUrl` | plain-http url used to read the current exit ip (the binary has no TLS stack) |
 | `routerDb` | 9router sqlite, read for the Usage tab |
 
-`config.json`, `usage.json`, `xyntate.log` and the exe all live next to each other and are
+`config.json`, `usage.json`, `burned.json`, `xyntate.log` and the exe all live next to each other and are
 gitignored — only `config.example.json` is committed.
 
 ## Build

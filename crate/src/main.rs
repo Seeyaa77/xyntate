@@ -12,7 +12,7 @@
 // real one rather than a cached replay, rotates the Cloudflare WARP egress before retrying.
 // The client only ever sees a normal answer.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,7 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
 const INSTANT_MS: u128 = 400;
@@ -51,6 +52,13 @@ struct Config {
     force_model: bool,
     #[serde(default = "d_max_hops")]
     max_hops: u32,
+    /// Pauses per hop that should rotate at most 6 times: Cloudflare hands back blocks that are
+    /// already spent for today, and stopping on the first new /64 was the whole bug.
+    #[serde(default = "d_tries")]
+    hop_tries: u32,
+    /// openhop's Turbo list: salted hashes of the exits already spent today, shared by its users.
+    #[serde(default = "d_turbo")]
+    turbo_file: String,
     #[serde(default = "d_gap")]
     hop_gap_ms: u64,
     #[serde(default = "d_warp")]
@@ -64,7 +72,9 @@ struct Config {
 fn d_port() -> u16 { 20129 }
 fn d_host() -> String { "127.0.0.1".into() }
 fn d_true() -> bool { true }
-fn d_max_hops() -> u32 { 3 }
+fn d_max_hops() -> u32 { 4 }
+fn d_tries() -> u32 { 6 }
+fn d_turbo() -> String { "C:/Users/fakeg/AppData/Local/openhop/guard/turbo.json".into() }
 fn d_gap() -> u64 { 15000 }
 fn d_warp() -> String { "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe".into() }
 fn d_egress() -> String { "http://cloudflare.com/cdn-cgi/trace".into() }
@@ -197,6 +207,11 @@ struct App {
     dirty: AtomicBool,
     state_path: String,
     log_path: String,
+    /// Block -> unix expiry: exits that already answered a real limit today.
+    burned: Mutex<BTreeMap<String, i64>>,
+    burned_path: String,
+    /// (loaded at, day, hashes) for openhop's Turbo list, refreshed once a minute.
+    turbo: Mutex<(i64, String, HashSet<String>)>,
 }
 
 fn log_line(path: &str, msg: &str) {
@@ -245,6 +260,66 @@ impl App {
     fn ip_key(&self) -> String {
         let ip = self.egress.lock().unwrap().clone();
         if ip.is_empty() { "unknown".into() } else { ip }
+    }
+
+    fn load_burned(path: &str) -> BTreeMap<String, i64> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<BTreeMap<String, i64>>(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_burned(&self) {
+        let t = now();
+        let map = self.burned.lock().unwrap();
+        let live: BTreeMap<&String, &i64> = map.iter().filter(|(_, e)| **e > t).collect();
+        if let Ok(txt) = serde_json::to_string(&live) {
+            let _ = std::fs::write(&self.burned_path, txt);
+        }
+    }
+
+    /// Burned = this exit already answered a real limit today, here or (via openhop's Turbo)
+    /// on another machine. Rotating onto one of those is a rotation that changes nothing.
+    fn burned(&self, ip: &str) -> bool {
+        let block = block_key(ip);
+        if block.is_empty() {
+            return false;
+        }
+        if matches!(self.burned.lock().unwrap().get(&block), Some(e) if *e > now()) {
+            return true;
+        }
+        self.turbo_hashes().contains(&turbo_key(&utc_day(), &block))
+    }
+
+    fn mark_burned(&self, ip: &str) {
+        let block = block_key(ip);
+        if block.is_empty() {
+            return;
+        }
+        self.burned.lock().unwrap().insert(block.clone(), burned_expiry());
+        self.save_burned();
+        self.log(&format!("BURN {block} said no to a real request today"));
+    }
+
+    fn burned_count(&self) -> usize {
+        let t = now();
+        self.burned.lock().unwrap().values().filter(|e| **e > t).count()
+    }
+
+    fn turbo_hashes(&self) -> HashSet<String> {
+        let day = utc_day();
+        {
+            let c = self.turbo.lock().unwrap();
+            if c.1 == day && now() - c.0 < 60 {
+                return c.2.clone();
+            }
+        }
+        let set = load_turbo(&self.cfg.turbo_file, &day);
+        let mut c = self.turbo.lock().unwrap();
+        c.0 = now();
+        c.1 = day;
+        c.2 = set.clone();
+        set
     }
 
     /// Record one finished attempt: counters, the per-IP and per-model split, and one
@@ -363,6 +438,73 @@ fn same_block(a: &str, b: &str) -> bool {
     head(a) == head(b)
 }
 
+/// opencode resets its free budget at 01:05 UTC, so nothing learned before that still counts.
+const RESET_AFTER_MIDNIGHT: i64 = 3900;
+
+/// The block the free limit counts by, spelled exactly like openhop does it: an IPv4 address
+/// as itself, an IPv6 address as its /64. The low 64 bits vary between connections; only this
+/// prefix is the bucket the wall sits in.
+fn block_key(ip: &str) -> String {
+    let clean = ip.trim().trim_start_matches('[').trim_end_matches(']').split('%').next().unwrap_or("");
+    if clean.is_empty() {
+        return String::new();
+    }
+    if !clean.contains(':') {
+        return clean.to_string();
+    }
+    let (left, right) = match clean.split_once("::") {
+        Some((l, r)) => (l, Some(r)),
+        None => (clean, None),
+    };
+    let norm = |g: &str| {
+        let t = g.trim_start_matches('0');
+        if t.is_empty() { "0".to_string() } else { t.to_string() }
+    };
+    let mut groups: Vec<String> = left.split(':').filter(|g| !g.is_empty()).map(norm).collect();
+    if let Some(r) = right {
+        let tail: Vec<String> = r.split(':').filter(|g| !g.is_empty()).map(norm).collect();
+        while groups.len() + tail.len() < 8 {
+            groups.push("0".into());
+        }
+        groups.extend(tail);
+    }
+    groups.truncate(4);
+    while groups.len() < 4 {
+        groups.push("0".into());
+    }
+    format!("{}::/64", groups.join(":"))
+}
+
+fn utc_day() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+fn burned_expiry() -> i64 {
+    let midnight = chrono::Utc::now().date_naive().and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+    midnight + 86_400 + RESET_AFTER_MIDNIGHT
+}
+
+/// Turbo's key: a day-salted hash, so the shared list never holds an address.
+fn turbo_key(day: &str, block: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(format!("openhop-turbo:{day}:{block}").as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect::<String>()[..16].to_string()
+}
+
+/// Turbo ships the whole day's spent exits as hashes keyed by block; only today's rows count.
+fn load_turbo(path: &str, day: &str) -> HashSet<String> {
+    let mut set = HashSet::new();
+    let Ok(text) = std::fs::read_to_string(path) else { return set };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return set };
+    let Some(entries) = v.get("entries").and_then(Value::as_object) else { return set };
+    for (hash, row) in entries {
+        if row.get(0).and_then(Value::as_str) == Some(day) && hash.len() == 16 {
+            set.insert(hash.clone());
+        }
+    }
+    set
+}
+
 /// Pull token counts out of a JSON body or an SSE tail.
 fn usage_of(text: &str) -> (u64, u64) {
     let mut prompt = 0u64;
@@ -399,7 +541,8 @@ fn err_json(status: u16, msg: &str, extra: Value) -> Response {
 // ---------------------------------------------------------------- warp
 
 const WARP_TIMEOUT: Duration = Duration::from_secs(20);
-const HOP_DEADLINE: Duration = Duration::from_secs(70);
+// One rotation is ~11s; six tries of a spent block pool must still fit.
+const HOP_DEADLINE: Duration = Duration::from_secs(200);
 
 /// warp-cli can sit on a prompt or a daemon that never answers, so every call is capped
 /// and gets a null stdin: no inherited console, no waiting for input, no zombie child.
@@ -488,36 +631,60 @@ async fn hop_run(app: &App, reason: &str) -> bool {
         let cur = app.egress.lock().unwrap().clone();
         if cur.is_empty() { egress_ip(app).await } else { cur }
     };
-    app.hop_step(&format!("rotating from {before}"));
+    // Cloudflare hands out a /64 that is often already spent for today, and the free limit is
+    // per /64. A rotation onto a spent block looks exactly like a rotation that did nothing, so
+    // keep rotating until the block is new *and* unknown to both our own ledger and Turbo.
+    let tries = app.cfg.hop_tries.max(1);
+    let mut from = before.clone();
+    for round in 1..=tries {
+        let tag = if round > 1 { format!(" ({round}/{tries})") } else { String::new() };
+        app.hop_step(&format!("rotating from {from}{tag}"));
 
-    warp_cli(app, &["tunnel", "rotate-keys"]).await;
-    app.hop_step("resetting endpoint");
-    warp_cli(app, &["tunnel", "endpoint", "reset"]).await;
-    app.hop_step("reconnecting");
-    warp_cli(app, &["disconnect"]).await;
-    tokio::time::sleep(Duration::from_secs(1)).await;
-    warp_cli(app, &["connect"]).await;
+        warp_cli(app, &["tunnel", "rotate-keys"]).await;
+        warp_cli(app, &["tunnel", "endpoint", "reset"]).await;
+        warp_cli(app, &["disconnect"]).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        warp_cli(app, &["connect"]).await;
 
-    for i in 1..=12 {
-        // Step text only: twelve log lines per rotation buried the ones that matter.
-        app.hop.lock().unwrap().step = format!("waiting for a new ip ({i}/12)");
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let st = warp_cli(app, &["status"]).await;
-        if !st.to_ascii_lowercase().contains("connected") {
+        let mut landed = String::new();
+        for i in 1..=12 {
+            // Step text only: twelve log lines per rotation buried the ones that matter.
+            app.hop.lock().unwrap().step = format!("waiting for a new ip ({i}/12)");
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let st = warp_cli(app, &["status"]).await;
+            if !st.to_ascii_lowercase().contains("connected") {
+                continue;
+            }
+            let ip = egress_ip(app).await;
+            if ip.is_empty() || same_block(&ip, &from) {
+                continue;
+            }
+            landed = ip;
+            break;
+        }
+
+        if landed.is_empty() {
+            app.log(&format!("HOP failed - cloudflare kept the same block ({round}/{tries})"));
             continue;
         }
-        let ip = egress_ip(app).await;
-        if ip.is_empty() || same_block(&ip, &before) {
+
+        *app.egress.lock().unwrap() = landed.clone();
+        if app.burned(&landed) {
+            app.log(&format!("HOP skipping burned {} ({round}/{tries})", block_key(&landed)));
+            from = landed;
             continue;
         }
-        *app.egress.lock().unwrap() = ip.clone();
-        app.note_hop(true, &before, &ip, reason);
-        app.log(&format!("HOP ok egress={ip}"));
+
+        app.note_hop(true, &before, &landed, reason);
+        app.log(&format!("HOP ok egress={landed} ({round}/{tries})"));
         return true;
     }
 
-    app.note_hop(false, &before, "", reason);
-    app.log("HOP failed - cloudflare kept the same block");
+    // Every candidate was spent or unchanged. Report the address we are actually on, because
+    // that is what the caller's next request will leave from.
+    let now_ip = app.egress.lock().unwrap().clone();
+    app.note_hop(false, &before, &now_ip, reason);
+    app.log(&format!("HOP failed - {tries} tries, every block was burned or unchanged"));
     false
 }
 
@@ -651,7 +818,13 @@ async fn state(State(app): State<Arc<App>>) -> Response {
         "warpInstalled": app.warp_installed(),
         "warpCli": app.warp_bin(),
         "warpJob": app.warp_job.lock().unwrap().clone(),
-        "config": { "upstream": app.cfg.upstream, "maxHops": app.cfg.max_hops, "hopGapMs": app.cfg.hop_gap_ms },
+        "burned": app.burned_count(),
+        "config": {
+            "upstream": app.cfg.upstream,
+            "maxHops": app.cfg.max_hops,
+            "hopGapMs": app.cfg.hop_gap_ms,
+            "hopTries": app.cfg.hop_tries,
+        },
     }))
     .into_response()
 }
@@ -834,6 +1007,11 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
                     text.chars().take(120).collect::<String>().replace('\n', " ")
                 ));
                 last = (code, text);
+                // Only a real upstream limit spends the exit. A sub-ms reply is 9router
+                // replaying its own cached failure and says nothing about the address.
+                if !cooled {
+                    app.mark_burned(&ip);
+                }
                 hop(&app, "limit").await;
                 retry_model = if cooled {
                     app.pool[(attempt as usize + 1) % app.pool.len()].clone()
@@ -924,6 +1102,7 @@ async fn serve() {
     let pool = cfg.pool();
     let state_path = base.join("usage.json").to_string_lossy().to_string();
     let log_path = base.join("xyntate.log").to_string_lossy().to_string();
+    let burned_path = base.join("burned.json").to_string_lossy().to_string();
 
     let mut stats: Stats = std::fs::read_to_string(&state_path)
         .ok()
@@ -948,6 +1127,9 @@ async fn serve() {
         dirty: AtomicBool::new(false),
         state_path,
         log_path,
+        burned: Mutex::new(App::load_burned(&burned_path)),
+        burned_path,
+        turbo: Mutex::new((0, String::new(), HashSet::new())),
     });
 
     *app.egress.lock().unwrap() = egress_ip(&app).await;
@@ -1974,6 +2156,8 @@ mod gui {
                         ("upstream", cfg.get("upstream").and_then(Value::as_str).unwrap_or("").to_string()),
                         ("max hops", cfg.get("maxHops").map(|x| x.to_string()).unwrap_or_default()),
                         ("hop gap", format!("{}s", cfg.get("hopGapMs").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0)),
+                        ("rotations per hop", cfg.get("hopTries").map(|x| x.to_string()).unwrap_or_default()),
+                        ("spent exits today", v.get("burned").map(|x| x.to_string()).unwrap_or_default()),
                     ] {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(k).size(11.0).color(MUTE));

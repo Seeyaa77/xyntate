@@ -1,6 +1,7 @@
 # local runtime, never committed
 /config.json
 /usage.json
+/burned.json
 /*.log
 /*.exe
 /crate/target/
