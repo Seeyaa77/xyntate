@@ -71,6 +71,13 @@ struct Config {
     egress_url: String,
     #[serde(default = "d_sqlite")]
     router_db: String,
+    /// Where releases come from: `owner/repo` on GitHub. Empty = no update check at all.
+    #[serde(default = "d_repo")]
+    repo: String,
+    /// Check on boot and every 6 hours, and install a newer release when the proxy is idle.
+    /// false = still check and show it, but only install when asked.
+    #[serde(default = "d_true")]
+    auto_update: bool,
 }
 
 fn d_port() -> u16 { 20129 }
@@ -84,6 +91,7 @@ fn d_gap() -> u64 { 15000 }
 fn d_warp() -> String { "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe".into() }
 fn d_egress() -> String { "http://cloudflare.com/cdn-cgi/trace".into() }
 fn d_sqlite() -> String { "C:/Users/fakeg/AppData/Roaming/9router/db/data.sqlite".into() }
+fn d_repo() -> String { "Seeyaa77/xyntate".into() }
 
 impl Config {
     fn pool(&self) -> Vec<String> {
@@ -197,6 +205,18 @@ fn now() -> i64 {
 
 // ---------------------------------------------------------------- app
 
+/// The newest release seen on GitHub, and what the updater is doing about it.
+#[derive(Clone, Default)]
+struct Upd {
+    latest: String,
+    url: String,
+    size: u64,
+    checked: i64,
+    error: String,
+    /// "", "downloading", "installing" — empty means nothing in flight.
+    state: String,
+}
+
 struct App {
     cfg: Config,
     pool: Vec<String>,
@@ -221,6 +241,7 @@ struct App {
     turbo: Mutex<(i64, String, HashSet<String>)>,
     /// The same list pulled straight from the service, refreshed in the background.
     turbo_remote: Mutex<(String, HashSet<String>)>,
+    update: Mutex<Upd>,
 }
 
 fn log_line(path: &str, msg: &str) {
@@ -894,11 +915,14 @@ async fn state(State(app): State<Arc<App>>) -> Response {
         "warpJob": app.warp_job.lock().unwrap().clone(),
         "burned": app.burned_count(),
         "turbo": app.turbo_remote.lock().unwrap().1.len(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "update": update_json(&app),
         "config": {
             "upstream": app.cfg.upstream,
             "maxHops": app.cfg.max_hops,
             "hopGapMs": app.cfg.hop_gap_ms,
             "hopTries": app.cfg.hop_tries,
+            "autoUpdate": app.cfg.auto_update,
         },
     }))
     .into_response()
@@ -1001,6 +1025,233 @@ async fn warp_install(app: &App) -> String {
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
     "installer finished but warp-cli is still missing".into()
+}
+
+// ---------------------------------------------------------------- updates
+
+/// Newest published release, read through curl.exe (this binary has no TLS stack).
+/// Returns (tag, exe url, exe size in bytes).
+fn latest_release(repo: &str) -> Result<(String, String, u64), String> {
+    use std::os::windows::process::CommandExt;
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    let out = std::process::Command::new("curl.exe")
+        .args(["-sS", "--max-time", "20", "-H", "Accept: application/vnd.github+json", "-A", "xyntate"])
+        .arg(&url)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "curl exit {}: {}",
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stderr).chars().take(120).collect::<String>()
+        ));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("bad json: {e}"))?;
+    if let Some(m) = v.get("message").and_then(Value::as_str) {
+        return Err(m.to_string());
+    }
+    let tag = v.get("tag_name").and_then(Value::as_str).unwrap_or_default().to_string();
+    let asset = v
+        .get("assets")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|x| x.get("name").and_then(Value::as_str) == Some("xyntate.exe")));
+    let url = asset.and_then(|a| a.get("browser_download_url")).and_then(Value::as_str).unwrap_or_default().to_string();
+    let size = asset.and_then(|a| a.get("size")).and_then(Value::as_u64).unwrap_or(0);
+    if tag.is_empty() || url.is_empty() {
+        return Err("release carries no xyntate.exe".into());
+    }
+    Ok((tag, url, size))
+}
+
+/// Only a strictly higher remote version counts: a local build that is already ahead of the
+/// last release must never be replaced by it (and auto-update must never become a downgrade).
+fn is_newer(remote: &str, local: &str) -> bool {
+    let parts = |s: &str| -> Vec<u64> {
+        s.trim_start_matches(['v', 'V'])
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|x| !x.is_empty())
+            .filter_map(|x| x.parse().ok())
+            .collect()
+    };
+    let (a, b) = (parts(remote), parts(local));
+    for i in 0..a.len().max(b.len()) {
+        let (x, y) = (a.get(i).copied().unwrap_or(0), b.get(i).copied().unwrap_or(0));
+        if x != y {
+            return x > y;
+        }
+    }
+    false
+}
+
+#[cfg(test)]
+mod newer {
+    use super::is_newer;
+    #[test]
+    fn only_strictly_higher_counts() {
+        assert!(is_newer("v0.2.0", "0.1.3"));
+        assert!(is_newer("v0.10.0", "0.9.9"));
+        assert!(!is_newer("v0.1.3", "0.2.0"));
+        assert!(!is_newer("v0.2.0", "0.2.0"));
+        assert!(!is_newer("", "0.2.0"));
+    }
+}
+
+fn update_json(app: &App) -> Value {
+    let u = app.update.lock().unwrap().clone();
+    let current = env!("CARGO_PKG_VERSION");
+    json!({
+        "current": current,
+        "latest": u.latest,
+        "available": is_newer(&u.latest, current),
+        "url": u.url,
+        "size": u.size,
+        "checked": u.checked,
+        "error": u.error,
+        "state": u.state,
+        "auto": app.cfg.auto_update,
+    })
+}
+
+/// Put the published exe in place of the running one. Windows lets a running image be
+/// renamed but not overwritten, so the order is: download, rename self to .old, move the new
+/// file in, then let a detached shell start it once this process is gone.
+fn swap_exe(app: &App) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let (url, want, tag) = {
+        let u = app.update.lock().unwrap();
+        (u.url.clone(), u.size, u.latest.clone())
+    };
+    if url.is_empty() {
+        return Err("no release url".into());
+    }
+    app.update.lock().unwrap().state = "downloading".into();
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    let new = exe.with_file_name("xyntate.new.exe");
+    let _ = std::fs::remove_file(&new);
+    let dl = std::process::Command::new("curl.exe")
+        .args(["-L", "-sS", "--max-time", "600", "-o"])
+        .arg(&new)
+        .arg(&url)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    let got = std::fs::metadata(&new).map(|m| m.len()).unwrap_or(0);
+    if !dl.status.success() || got < 3_000_000 || (want > 0 && got != want) {
+        let _ = std::fs::remove_file(&new);
+        return Err(format!(
+            "download failed ({got} of {want} bytes): {}",
+            String::from_utf8_lossy(&dl.stderr).chars().take(90).collect::<String>()
+        ));
+    }
+    app.update.lock().unwrap().state = "installing".into();
+    let old = exe.with_file_name("xyntate.old.exe");
+    let _ = std::fs::remove_file(&old);
+    std::fs::rename(&exe, &old).map_err(|e| format!("rename self: {e}"))?;
+    if let Err(e) = std::fs::rename(&new, &exe) {
+        let _ = std::fs::rename(&old, &exe);
+        return Err(format!("rename new: {e}"));
+    }
+    app.log(&format!("UPDATE {tag} installed, restarting"));
+    let cmd = format!("ping -n 3 127.0.0.1 >nul & start \"\" \"{}\" --headless", exe.display());
+    let _ = std::process::Command::new("cmd.exe")
+        .args(["/c", &cmd])
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    Ok(format!("{tag} installed"))
+}
+
+async fn api_update(State(app): State<Arc<App>>) -> Response {
+    if !app.update.lock().unwrap().state.is_empty() {
+        let state = app.update.lock().unwrap().state.clone();
+        return Json(json!({ "ok": true, "state": state })).into_response();
+    }
+    if app.update.lock().unwrap().url.is_empty() {
+        return Json(json!({ "ok": false, "step": "no newer release known yet" })).into_response();
+    }
+    app.update.lock().unwrap().state = "downloading".into();
+    let app2 = app.clone();
+    tokio::spawn(async move {
+        let res = tokio::task::spawn_blocking(move || swap_exe(&app2)).await.unwrap_or_else(|e| Err(format!("{e}")));
+        match res {
+            Ok(msg) => {
+                app.log(&format!("UPDATE {msg}"));
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                std::process::exit(0);
+            }
+            Err(e) => {
+                app.log(&format!("UPDATE failed: {e}"));
+                let mut u = app.update.lock().unwrap();
+                u.state = String::new();
+                u.error = e;
+            }
+        }
+    });
+    Json(json!({ "ok": true, "step": "downloading" })).into_response()
+}
+
+/// Looks for a newer release on boot and every half hour. Installs it only when the proxy
+/// has been quiet for two minutes, so the swap never lands in the middle of a request.
+async fn update_loop(app: Arc<App>) {
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    loop {
+        let repo = app.cfg.repo.trim().to_string();
+        if repo.is_empty() {
+            return;
+        }
+        let check = tokio::task::spawn_blocking(move || latest_release(&repo)).await.unwrap_or_else(|e| Err(format!("{e}")));
+        let mut go = false;
+        match check {
+            Ok((tag, url, size)) => {
+                let fresh = is_newer(&tag, env!("CARGO_PKG_VERSION"));
+                {
+                    let mut u = app.update.lock().unwrap();
+                    u.latest = tag.clone();
+                    u.url = url;
+                    u.size = size;
+                    u.checked = now();
+                    u.error = String::new();
+                }
+                if fresh {
+                    let quiet = app.events.lock().unwrap().back().map(|e| now() - e.t > 120).unwrap_or(true);
+                    go = app.cfg.auto_update && quiet && app.update.lock().unwrap().state.is_empty();
+                    app.log(&format!("UPDATE {tag} out{}", if go { ", installing while idle" } else { "" }));
+                }
+            }
+            Err(e) => {
+                let mut u = app.update.lock().unwrap();
+                u.checked = now();
+                u.error = e;
+            }
+        }
+        if go {
+            let res = tokio::task::spawn_blocking({
+                let a = app.clone();
+                move || swap_exe(&a)
+            })
+            .await
+            .unwrap_or_else(|e| Err(format!("{e}")));
+            match res {
+                Ok(msg) => {
+                    app.log(&format!("UPDATE {msg}"));
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    app.log(&format!("UPDATE failed: {e}"));
+                    let mut u = app.update.lock().unwrap();
+                    u.state = String::new();
+                    u.error = e;
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(1800)).await;
+    }
 }
 
 async fn models(State(app): State<Arc<App>>) -> Response {
@@ -1207,6 +1458,7 @@ async fn serve() {
         burned_path,
         turbo: Mutex::new((0, String::new(), HashSet::new())),
         turbo_remote: Mutex::new((String::new(), HashSet::new())),
+        update: Mutex::new(Upd::default()),
     });
 
     *app.egress.lock().unwrap() = egress_ip(&app).await;
@@ -1263,6 +1515,12 @@ async fn serve() {
     }
 
     {
+        // Releases: checked on boot and every half hour, installed while the proxy is idle.
+        let app = app.clone();
+        tokio::spawn(update_loop(app));
+    }
+
+    {
         let app = app.clone();
         tokio::spawn(async move {
             let mut tick = 0u64;
@@ -1288,6 +1546,7 @@ async fn serve() {
         .route("/api/state", get(state))
         .route("/api/hop", post(api_hop))
         .route("/api/warp", post(api_warp))
+        .route("/api/update", post(api_update))
         .route("/healthz", get(health))
         .route("/v1/models", get(models))
         .route("/models", get(models))
@@ -1338,6 +1597,7 @@ mod gui {
     enum Cmd {
         Hop,
         StartProxy,
+        Update,
         Warp(&'static str),
     }
 
@@ -1447,6 +1707,13 @@ mod gui {
                                 .creation_flags(0x0800_0000)
                                 .spawn();
                         }
+                    }
+                    Cmd::Update => {
+                        let base = base.clone();
+                        let client = client.clone();
+                        std::thread::spawn(move || {
+                            let _ = client.post(format!("{base}/api/update")).timeout(Duration::from_secs(30)).send();
+                        });
                     }
                     Cmd::Warp(action) => {
                         let base = base.clone();
@@ -1704,6 +1971,24 @@ mod gui {
                         if !err.is_empty() && ui.button("Start proxy").clicked() {
                             let _ = tx.send(Cmd::StartProxy);
                         }
+                        if let Some(u) = state.as_ref().and_then(|v| v.get("update")) {
+                            let busy = u.get("state").and_then(Value::as_str).unwrap_or("");
+                            let ready = u.get("available").and_then(Value::as_bool).unwrap_or(false);
+                            if !busy.is_empty() {
+                                ui.label(RichText::new(format!("update {busy}")).size(11.0).color(LIMIT));
+                            } else if ready {
+                                let latest = u.get("latest").and_then(Value::as_str).unwrap_or("new");
+                                let btn = egui::Button::new(RichText::new(format!("{latest} ready")).size(11.5).strong().color(BG))
+                                    .fill(LIMIT)
+                                    .stroke(Stroke::NONE);
+                                if ui.add(btn).clicked() {
+                                    let _ = tx.send(Cmd::Update);
+                                }
+                                if ui.add(egui::Button::new(RichText::new("Update").size(11.5)).fill(Color32::TRANSPARENT)).clicked() {
+                                    let _ = tx.send(Cmd::Update);
+                                }
+                            }
+                        }
                         if hop_running {
                             let step = hop.get("step").and_then(Value::as_str).unwrap_or("starting");
                             ui.label(RichText::new(short(step, 34)).size(11.5).color(LIMIT));
@@ -1758,6 +2043,8 @@ mod gui {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(RichText::new("127.0.0.1:20129").monospace().size(10.5).color(MUTE));
+                    ui.label(RichText::new("·").size(10.5).color(MUTE));
+                    ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).monospace().size(10.5).color(MUTE));
                     ui.label(RichText::new("·").size(10.5).color(MUTE));
                     ui.label(RichText::new(format!("pool {} models", state.as_ref().and_then(|v| v.get("pool")).and_then(Value::as_array).map(|a| a.len()).unwrap_or(0))).size(10.5).color(MUTE));
                     ui.label(RichText::new("·").size(10.5).color(MUTE));

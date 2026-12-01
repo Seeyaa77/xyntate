@@ -51,6 +51,17 @@ So a hop rotates up to `hopTries` times and only accepts an exit that is
 Both ledgers expire at 01:05 UTC, when opencode's free budget starts over. The Cloudflare tab
 shows how many exits are spent today and how many rows the shared list has.
 
+## Updates
+
+The proxy asks GitHub for the newest release right after it boots and every half hour. When a
+newer tag exists it shows up in the window's top bar (`v0.2.1 ready`) and can be installed with
+one click, which drops the new exe next to the old one and restarts headless.
+
+With `autoUpdate` on (the default) it installs by itself, but only when no request has gone
+through for two minutes — a swap never lands in the middle of a stream. Downloads go through
+`curl.exe`, so the binary still needs no TLS stack. The replaced build is left beside it as
+`xyntate.old.exe`; the next start removes nothing, so that file is yours to delete.
+
 ## Window
 
 `xyntate.exe` with no arguments opens the window:
@@ -90,6 +101,8 @@ observed before one (`~N`).
 | `warpCli` | warp-cli.exe path |
 | `egressUrl` | plain-http url used to read the current exit ip (the binary has no TLS stack) |
 | `routerDb` | 9router sqlite, read for the Usage tab |
+| `repo` | GitHub `owner/repo` releases are read from; `""` = never check |
+| `autoUpdate` | true = install a newer release while the proxy is idle |
 
 `config.json`, `usage.json`, `burned.json`, `xyntate.log` and the exe all live next to each other and are
 gitignored — only `config.example.json` is committed.
