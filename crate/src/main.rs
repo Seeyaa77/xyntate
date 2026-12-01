@@ -1978,23 +1978,25 @@ mod gui {
                         if !err.is_empty() && ui.button("Start proxy").clicked() {
                             let _ = tx.send(Cmd::StartProxy);
                         }
-                        if let Some(u) = state.as_ref().and_then(|v| v.get("update")) {
+                        {
+                            // The version in the header is the running build's own; the badge next to
+                            // it only appears once GitHub has a strictly newer release.
+                            let u = state.as_ref().and_then(|v| v.get("update")).cloned().unwrap_or(Value::Null);
                             let busy = u.get("state").and_then(Value::as_str).unwrap_or("");
                             let ready = u.get("available").and_then(Value::as_bool).unwrap_or(false);
-                            if !busy.is_empty() {
-                                ui.label(RichText::new(format!("update {busy}")).size(11.0).color(LIMIT));
-                            } else if ready {
+                            if ready {
                                 let latest = u.get("latest").and_then(Value::as_str).unwrap_or("new");
-                                let btn = egui::Button::new(RichText::new(format!("{latest} ready")).size(11.5).strong().color(BG))
+                                let btn = egui::Button::new(RichText::new(format!("Update {latest}")).size(11.5).strong().color(BG))
                                     .fill(LIMIT)
                                     .stroke(Stroke::NONE);
-                                if ui.add(btn).clicked() {
+                                if ui.add(btn).on_hover_text("download the release and restart the proxy").clicked() {
                                     let _ = tx.send(Cmd::Update);
                                 }
-                                if ui.add(egui::Button::new(RichText::new("Update").size(11.5)).fill(Color32::TRANSPARENT)).clicked() {
-                                    let _ = tx.send(Cmd::Update);
-                                }
+                            } else if !busy.is_empty() {
+                                ui.label(RichText::new(format!("update {busy}")).size(11.0).color(LIMIT));
                             }
+                            let ver = state.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).unwrap_or(env!("CARGO_PKG_VERSION"));
+                            pill(ui, &format!("v{ver}"), MUTE);
                         }
                         if hop_running {
                             let step = hop.get("step").and_then(Value::as_str).unwrap_or("starting");
@@ -2050,8 +2052,6 @@ mod gui {
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
                     ui.label(RichText::new("127.0.0.1:20129").monospace().size(10.5).color(MUTE));
-                    ui.label(RichText::new("·").size(10.5).color(MUTE));
-                    ui.label(RichText::new(format!("v{}", env!("CARGO_PKG_VERSION"))).monospace().size(10.5).color(MUTE));
                     ui.label(RichText::new("·").size(10.5).color(MUTE));
                     ui.label(RichText::new(format!("pool {} models", state.as_ref().and_then(|v| v.get("pool")).and_then(Value::as_array).map(|a| a.len()).unwrap_or(0))).size(10.5).color(MUTE));
                     ui.label(RichText::new("·").size(10.5).color(MUTE));
