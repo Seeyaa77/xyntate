@@ -31,6 +31,7 @@ jobs:
           New-Item -ItemType Directory -Force dist/assets, dist/scripts | Out-Null
           Copy-Item crate/target/release/xyntate.exe dist/xyntate.exe
           Copy-Item config.example.json dist/config.json
+          Copy-Item config.example.json dist/config.example.json
           Copy-Item README.md dist/README.md
           Copy-Item assets/xyntate.ico dist/assets/
           Copy-Item scripts/start.bat, scripts/start-hidden.vbs, scripts/install-autostart.bat dist/
