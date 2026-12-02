@@ -61,7 +61,12 @@ shows how many exits are spent today and how many rows the shared list has.
 
 ## Updates
 
-The proxy asks GitHub for the newest release right after it boots and every half hour. The
+The proxy asks GitHub for the newest release right after it boots and every half hour. It reads
+the tag from `github.com/<repo>/releases/latest` (the redirect ends in `/tag/vX.Y.Z`), not from the REST
+API, because api.github.com allows 60 anonymous calls per hour per IP and a Cloudflare exit is shared with
+strangers. The last good answer is kept in `update.json` beside the exe, so a start without network still
+names the release it saw. A failed check never turns the header red — it reads `v0.4.4 · offline` and the
+reason is in the tooltip. The
 window's top bar always carries one button that names the build you run and the build that is published:
 `v0.4.3 · latest` when you are current, `v0.4.3 → v0.4.4` when there is something to install. Pressing it
 re-reads GitHub and, if a newer release exists, downloads it, drops it next to the old exe and restarts

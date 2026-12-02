@@ -1094,9 +1094,57 @@ async fn warp_install(app: &App) -> String {
 
 // ---------------------------------------------------------------- updates
 
+/// Newest published tag, read from the plain web redirect instead of the API:
+/// api.github.com allows 60 anonymous calls per hour *per IP*, and a Cloudflare exit is
+/// shared with strangers, so that budget is usually already spent. github.com itself has
+/// no such quota.
+fn latest_tag_web(repo: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let out = std::process::Command::new("curl.exe")
+        .args(["-sS", "-L", "-o", "NUL", "--max-time", "20", "-A", "xyntate", "-w", "%{url_effective}"])
+        .arg(&url)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("curl exit {}", out.status.code().unwrap_or(-1)));
+    }
+    let end = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tag = end.rsplit('/').next().unwrap_or("").to_string();
+    if tag.starts_with('v') && tag.chars().any(|c| c.is_ascii_digit()) {
+        Ok(tag)
+    } else {
+        Err(format!("no tag in {end}"))
+    }
+}
+
+/// Size of the published exe, so a truncated download is caught before it replaces anything.
+fn asset_size(url: &str) -> u64 {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("curl.exe")
+        .args(["-sI", "-L", "--max-time", "20", "-A", "xyntate"])
+        .arg(url)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output();
+    let text = out.map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase()).unwrap_or_default();
+    text.lines()
+        .filter_map(|l| l.strip_prefix("content-length:"))
+        .filter_map(|v| v.trim().parse::<u64>().ok())
+        .last()
+        .unwrap_or(0)
+}
+
 /// Newest published release, read through curl.exe (this binary has no TLS stack).
 /// Returns (tag, exe url, exe size in bytes).
 fn latest_release(repo: &str) -> Result<(String, String, u64), String> {
+    if let Ok(tag) = latest_tag_web(repo) {
+        let url = format!("https://github.com/{repo}/releases/download/{tag}/xyntate.exe");
+        let size = asset_size(&url);
+        return Ok((tag, url, size));
+    }
     use std::os::windows::process::CommandExt;
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let out = std::process::Command::new("curl.exe")
@@ -1179,6 +1227,38 @@ fn update_json(app: &App) -> Value {
     })
 }
 
+fn update_cache_path() -> std::path::PathBuf {
+    base_dir().join("update.json")
+}
+
+/// Keep the last good answer on disk, so a start without network still names the release it
+/// saw instead of looking like it never checked.
+fn save_update(app: &App) {
+    let u = app.update.lock().unwrap().clone();
+    if u.latest.is_empty() {
+        return;
+    }
+    let v = json!({ "latest": u.latest, "url": u.url, "size": u.size, "checked": u.checked });
+    let _ = std::fs::write(update_cache_path(), serde_json::to_string_pretty(&v).unwrap_or_default());
+}
+
+fn load_update(app: &App) {
+    let text = std::fs::read_to_string(update_cache_path()).unwrap_or_default();
+    let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+    let latest = v.get("latest").and_then(Value::as_str).unwrap_or("").to_string();
+    if latest.is_empty() {
+        return;
+    }
+    let mut u = app.update.lock().unwrap();
+    if !u.latest.is_empty() {
+        return;
+    }
+    u.latest = latest;
+    u.url = v.get("url").and_then(Value::as_str).unwrap_or("").to_string();
+    u.size = v.get("size").and_then(Value::as_u64).unwrap_or(0);
+    u.checked = v.get("checked").and_then(Value::as_i64).unwrap_or(0);
+}
+
 /// Put the published exe in place of the running one. Windows lets a running image be
 /// renamed but not overwritten, so the order is: download, rename self to .old, move the new
 /// file in, then let a detached shell start it once this process is gone.
@@ -1251,13 +1331,13 @@ async fn api_update(State(app): State<Arc<App>>) -> Response {
         }
         Err(e) => {
             let mut u = app.update.lock().unwrap();
-            u.checked = now();
             u.error = e.clone();
             drop(u);
             return Json(json!({ "ok": false, "step": format!("check failed: {e}") })).into_response();
         }
     }
     {
+        save_update(&app);
         let u = app.update.lock().unwrap();
         // The button must not reinstall the build that is already running.
         if !is_newer(&u.latest, env!("CARGO_PKG_VERSION")) {
@@ -1289,6 +1369,7 @@ async fn api_update(State(app): State<Arc<App>>) -> Response {
 /// Looks for a newer release on boot and every half hour. Installs it only when the proxy
 /// has been quiet for two minutes, so the swap never lands in the middle of a request.
 async fn update_loop(app: Arc<App>) {
+    load_update(&app);
     tokio::time::sleep(Duration::from_secs(15)).await;
     loop {
         let repo = app.cfg.repo.trim().to_string();
@@ -1308,6 +1389,7 @@ async fn update_loop(app: Arc<App>) {
                     u.checked = now();
                     u.error = String::new();
                 }
+                save_update(&app);
                 if fresh {
                     let quiet = app.events.lock().unwrap().back().map(|e| now() - e.t > 120).unwrap_or(true);
                     go = app.cfg.auto_update && quiet && app.update.lock().unwrap().state.is_empty();
@@ -1315,8 +1397,9 @@ async fn update_loop(app: Arc<App>) {
                 }
             }
             Err(e) => {
+                // A failed check keeps the last known release and its timestamp: only the
+                // error text changes, so the header never loses the version it knows.
                 let mut u = app.update.lock().unwrap();
-                u.checked = now();
                 u.error = e;
             }
         }
@@ -2129,14 +2212,16 @@ mod gui {
                             let err = u.get("error").and_then(Value::as_str).unwrap_or("");
                             let checked = u.get("checked").and_then(Value::as_i64).unwrap_or(0);
                             let ver = state.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).unwrap_or(env!("CARGO_PKG_VERSION"));
+                            // A failed check is a footnote, never the headline: the button keeps
+                            // naming the build it runs, and the reason sits in the tooltip.
                             let (text, fill, col, hover) = if ready {
                                 (format!("v{ver}  →  {latest}"), LIMIT, BG, "download the new build and restart".to_string())
                             } else if !busy.is_empty() {
                                 (format!("v{ver}  ·  {busy}"), CARD2, LIMIT, "installing".to_string())
-                            } else if !err.is_empty() {
-                                (format!("v{ver}  ·  check failed"), CARD2, FAIL, short(err, 160).to_string())
                             } else if checked == 0 {
                                 (format!("v{ver}  ·  checking…"), CARD2, MUTE, "asking github for the newest release".to_string())
+                            } else if !err.is_empty() {
+                                (format!("v{ver}  ·  offline"), CARD2, MUTE, format!("last check failed: {} · click to try again", short(err, 140)))
                             } else {
                                 (format!("v{ver}  ·  latest"), CARD2, OK, format!("newest release is {latest}, checked {} ago · click to check again", ago(checked)))
                             };

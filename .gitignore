@@ -2,6 +2,7 @@
 /config.json
 /usage.json
 /burned.json
+/update.json
 /*.log
 /*.exe
 /crate/target/
