@@ -61,9 +61,11 @@ shows how many exits are spent today and how many rows the shared list has.
 
 ## Updates
 
-The proxy asks GitHub for the newest release right after it boots and every half hour. When a
-newer tag exists it shows up in the window's top bar (`v0.3.0 ready`, for example) and can be installed with
-one click, which drops the new exe next to the old one and restarts headless.
+The proxy asks GitHub for the newest release right after it boots and every half hour. The
+window's top bar always carries one button that names the build you run and the build that is published:
+`v0.4.3 · latest` when you are current, `v0.4.3 → v0.4.4` when there is something to install. Pressing it
+re-reads GitHub and, if a newer release exists, downloads it, drops it next to the old exe and restarts
+headless.
 
 With `autoUpdate` on (the default) it installs by itself, but only when no request has gone
 through for two minutes — a swap never lands in the middle of a stream. Downloads go through

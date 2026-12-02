@@ -1236,14 +1236,33 @@ async fn api_update(State(app): State<Arc<App>>) -> Response {
         let state = app.update.lock().unwrap().state.clone();
         return Json(json!({ "ok": true, "state": state })).into_response();
     }
+    // Every press re-reads the release first: the cached answer can be half an hour old, and
+    // the button must never refuse an update that exists.
+    let repo = app.cfg.repo.trim().to_string();
+    let check = tokio::task::spawn_blocking(move || latest_release(&repo)).await.unwrap_or_else(|e| Err(format!("{e}")));
+    match check {
+        Ok((tag, url, size)) => {
+            let mut u = app.update.lock().unwrap();
+            u.latest = tag;
+            u.url = url;
+            u.size = size;
+            u.checked = now();
+            u.error = String::new();
+        }
+        Err(e) => {
+            let mut u = app.update.lock().unwrap();
+            u.checked = now();
+            u.error = e.clone();
+            drop(u);
+            return Json(json!({ "ok": false, "step": format!("check failed: {e}") })).into_response();
+        }
+    }
     {
         let u = app.update.lock().unwrap();
-        if u.url.is_empty() {
-            return Json(json!({ "ok": false, "step": "no newer release known yet" })).into_response();
-        }
         // The button must not reinstall the build that is already running.
         if !is_newer(&u.latest, env!("CARGO_PKG_VERSION")) {
-            return Json(json!({ "ok": false, "step": "already on the newest release" })).into_response();
+            let step = format!("up to date with {}", u.latest);
+            return Json(json!({ "ok": true, "step": step })).into_response();
         }
     }
     app.update.lock().unwrap().state = "downloading".into();
@@ -2100,39 +2119,33 @@ mod gui {
                             let _ = tx.send(Cmd::StartProxy);
                         }
                         {
-                            // The version in the header is the running build's own; the badge next to
-                            // it only appears once GitHub has a strictly newer release.
+                            // One button: the version you run, the version that is published, and
+                            // the click that closes the gap. It re-checks on every press, so a
+                            // stale "latest" cannot hide a fresh release.
                             let u = state.as_ref().and_then(|v| v.get("update")).cloned().unwrap_or(Value::Null);
                             let busy = u.get("state").and_then(Value::as_str).unwrap_or("");
                             let ready = u.get("available").and_then(Value::as_bool).unwrap_or(false);
-                            if ready {
-                                let latest = u.get("latest").and_then(Value::as_str).unwrap_or("new");
-                                let btn = egui::Button::new(RichText::new(format!("Update {latest}")).size(11.5).strong().color(BG))
-                                    .fill(LIMIT)
-                                    .stroke(Stroke::NONE);
-                                if ui.add(btn).on_hover_text("download the release and restart the proxy").clicked() {
-                                    let _ = tx.send(Cmd::Update);
-                                }
-                            } else if !busy.is_empty() {
-                                ui.label(RichText::new(format!("update {busy}")).size(11.0).color(LIMIT));
-                            } else {
-                                // Say something even when there is nothing to install, so the
-                                // header never looks like the check is missing.
-                                let err = u.get("error").and_then(Value::as_str).unwrap_or("");
-                                let latest = u.get("latest").and_then(Value::as_str).unwrap_or("");
-                                let checked = u.get("checked").and_then(Value::as_i64).unwrap_or(0);
-                                if !err.is_empty() {
-                                    ui.label(RichText::new("update check failed").size(11.0).color(FAIL))
-                                        .on_hover_text(short(err, 160));
-                                } else if checked == 0 {
-                                    ui.label(RichText::new("checking for updates…").size(11.0).color(MUTE));
-                                } else {
-                                    ui.label(RichText::new(format!("up to date · {latest}")).size(11.0).color(OK))
-                                        .on_hover_text(format!("newest release is {latest}, checked {} ago", ago(checked)));
-                                }
-                            }
+                            let latest = u.get("latest").and_then(Value::as_str).unwrap_or("").to_string();
+                            let err = u.get("error").and_then(Value::as_str).unwrap_or("");
+                            let checked = u.get("checked").and_then(Value::as_i64).unwrap_or(0);
                             let ver = state.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).unwrap_or(env!("CARGO_PKG_VERSION"));
-                            pill(ui, &format!("v{ver}"), MUTE);
+                            let (text, fill, col, hover) = if ready {
+                                (format!("v{ver}  →  {latest}"), LIMIT, BG, "download the new build and restart".to_string())
+                            } else if !busy.is_empty() {
+                                (format!("v{ver}  ·  {busy}"), CARD2, LIMIT, "installing".to_string())
+                            } else if !err.is_empty() {
+                                (format!("v{ver}  ·  check failed"), CARD2, FAIL, short(err, 160).to_string())
+                            } else if checked == 0 {
+                                (format!("v{ver}  ·  checking…"), CARD2, MUTE, "asking github for the newest release".to_string())
+                            } else {
+                                (format!("v{ver}  ·  latest"), CARD2, OK, format!("newest release is {latest}, checked {} ago · click to check again", ago(checked)))
+                            };
+                            let btn = egui::Button::new(RichText::new(text).size(11.5).strong().color(col))
+                                .fill(fill)
+                                .stroke(if ready { Stroke::NONE } else { Stroke::new(1.0, BORDER) });
+                            if ui.add(btn).on_hover_text(hover).clicked() {
+                                let _ = tx.send(Cmd::Update);
+                            }
                         }
                         if hop_running {
                             let step = hop.get("step").and_then(Value::as_str).unwrap_or("starting");
