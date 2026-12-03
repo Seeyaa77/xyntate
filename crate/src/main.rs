@@ -515,6 +515,15 @@ impl App {
 
 // ---------------------------------------------------------------- helpers
 
+// A model id the upstream has never heard of. OpenBot and opencode hand the provider-stripped
+// id to the proxy ("deepseek-v4.1-flash-free"), while 9router only knows the prefixed form.
+fn unknown_model(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    ["not a valid model id", "model_not_found", "does not exist", "model is unavailable", "no such model"]
+        .iter()
+        .any(|h| t.contains(h))
+}
+
 fn is_limit(text: &str, status: u16) -> bool {
     let t = text.to_ascii_lowercase();
     const HARD: [&str; 8] = ["paid model", "buy a plan", "not licensed", "invalid api key", "model is unavailable", "deprecated", "model_not_found", "does not exist"];
@@ -1452,7 +1461,22 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
     // model; a placeholder ("hop", or nothing) starts on the pool. Retries always walk the
     // pool, which is what makes a limit disappear instead of reaching the caller.
     let asked = req.get("model").and_then(Value::as_str).unwrap_or_default().to_string();
-    let first = if asked.is_empty() || asked == "hop" || asked == "xyntate" { app.pool[0].clone() } else { asked };
+    // A bare id that matches the tail of a pool entry ("beam-free" -> "oc/beam-free") is mapped
+    // onto the prefixed one, so a caller that only knows the provider-stripped name still works.
+    let bare = asked.strip_prefix("custom:").unwrap_or(&asked);
+    let tail_name = bare.rsplit('/').next().unwrap_or(bare);
+    let tail = app
+        .pool
+        .iter()
+        .find(|m| m.rsplit('/').next() == Some(tail_name))
+        .cloned();
+    let first = if bare.is_empty() || bare == "hop" || bare == "xyntate" {
+        app.pool[0].clone()
+    } else if let Some(m) = tail {
+        m
+    } else {
+        bare.to_string()
+    };
     // Set after a limit. A fresh ip is usually enough for the same model to work again, so the
     // next attempt repeats it; only a cached 9router failure forces a different model.
     let mut retry_model = String::new();
@@ -1518,6 +1542,13 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
                 } else {
                     first.clone()
                 };
+                continue;
+            }
+            // An unknown bare id is not fatal: fall back to the head of the pool once, so a
+            // caller sending "deepseek-v4.1-flash-free" gets an answer instead of a 400.
+            if attempt == 0 && !asked.contains('/') && unknown_model(&text) {
+                app.log(&format!("MODEL {model} unknown upstream, retrying on {}", app.pool[0]));
+                retry_model = app.pool[0].clone();
                 continue;
             }
             app.record(&model, &ip, 0, 0, Ev::Fail, "upstream error", ms as u64);

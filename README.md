@@ -41,6 +41,10 @@ Point your client at `http://127.0.0.1:20129/v1` with your 9router api key.
    next model in the pool instead.
 4. After `maxHops` attempts the limit is passed to the caller.
 
+The model id the caller sends is matched to the pool: `gweh`, `custom:gweh`,
+`opencode/deepseek-v4.1-flash-free` and `deepseek-v4.1-flash-free` all resolve, and an id the
+upstream has never heard of falls back to the head of the pool instead of a 400.
+
 ## Why a rotation alone sometimes changes nothing
 
 The free wall is counted per IPv6 **/64**, and the low 64 bits of a WARP address vary between
