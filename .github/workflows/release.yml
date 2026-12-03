@@ -33,10 +33,11 @@ jobs:
           Copy-Item config.example.json dist/config.json
           Copy-Item config.example.json dist/config.example.json
           Copy-Item README.md dist/README.md
+          Copy-Item LICENSE dist/LICENSE
           Copy-Item assets/xyntate.ico dist/assets/
           Copy-Item scripts/start.bat, scripts/start-hidden.vbs, scripts/install-autostart.bat dist/
           Copy-Item scripts/start-hidden.vbs dist/scripts/
-          Compress-Archive -Path dist/xyntate.exe, dist/config.json, dist/README.md, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
+          Compress-Archive -Path dist/xyntate.exe, dist/config.json, dist/README.md, dist/LICENSE, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
       - name: installer
         shell: pwsh
         timeout-minutes: 15

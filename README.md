@@ -147,4 +147,10 @@ installer/              xyntate.iss, the Inno Setup script for the one-file setu
 assets/                 icon and logo
 .github/workflows/      release build for windows
 config.example.json     template
+LICENSE                 MIT
 ```
+
+## License
+
+MIT — see [LICENSE](LICENSE). Use it, fork it, ship it; the only requirement is keeping the
+copyright notice.
