@@ -16,7 +16,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 /// 9router's default port, then the ones it lands on when that one is taken.
-pub const PORTS: [u16; 6] = [20128, 20127, 20130, 3000, 8080, 11434];
+/// WHY: the generic dev ports (3000, 8080, 11434) are gone. Ollama, a llama.cpp server or
+/// Steam's debug port answer /v1/models with the same {"data":[...]} shape, so the probe
+/// could adopt a stranger as upstream and hand it the api key.
+pub const PORTS: [u16; 3] = [20128, 20127, 20130];
 
 /// /v1/models on a cold 9router took 1.5-4s here; 8s leaves room without hiding a hang.
 const PROBE_MS: u64 = 8_000;
@@ -194,6 +197,15 @@ mod tests {
     fn a_lan_upstream_is_not_second_guessed() {
         let got = candidates("http://192.168.1.9:20128/v1", 20129);
         assert_eq!(got, vec!["http://192.168.1.9:20128/v1".to_string()]);
+    }
+
+    #[test]
+    fn stays_inside_9routers_own_ports() {
+        let got = candidates("http://127.0.0.1:29999/v1", 20129);
+        for generic in [3000, 8080, 11434] {
+            assert!(!got.iter().any(|u| u.ends_with(&format!(":{generic}/v1"))), "{got:?}");
+        }
+        assert!(got.iter().any(|u| u.ends_with(":20128/v1")), "{got:?}");
     }
 
     #[test]
