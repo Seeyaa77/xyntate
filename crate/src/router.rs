@@ -4,7 +4,7 @@
 //! request died with "upstream unreachable" the moment 9router came back on another port
 //! (a second copy, a reinstall, the default port already taken) until the file was edited
 //! by hand. This module probes for it instead: 9router answers `/v1/models` with an OpenAI
-//! model list, a shape no other service on a dev box produces.
+//! model list carrying at least one model id, and that is what `looks_like_router` accepts.
 //!
 //! Order: `HOP_UPSTREAM`, the configured url, then the ports 9router is known to pick. A
 //! non-loopback configured url is never second-guessed - someone pointing at a box on the
@@ -79,11 +79,18 @@ pub fn looks_like_router(status: u16, body: &str) -> bool {
     if status != 200 {
         return false;
     }
-    match serde_json::from_str::<Value>(body) {
-        Ok(v) => v.get("data").map(Value::is_array).unwrap_or(false)
-            && v.get("object").and_then(Value::as_str) != Some("error"),
-        Err(_) => false,
+    let Ok(v) = serde_json::from_str::<Value>(body) else { return false };
+    if v.get("object").and_then(Value::as_str) != Some("list") {
+        return false;
     }
+    // WHY: `{"data":[...]}` alone is not a router. Ollama answers the same shape, and a bare
+    // array of models without `object:"list"` is any local runner; 9router always names a model.
+    v.get("data")
+        .and_then(Value::as_array)
+        .and_then(|models| models.first())
+        .and_then(|m| m.get("id"))
+        .and_then(Value::as_str)
+        .is_some_and(|id| !id.is_empty())
 }
 
 pub async fn probe(http: &reqwest::Client, base: &str, key: &str) -> bool {
@@ -211,7 +218,15 @@ mod tests {
     #[test]
     fn recognises_a_model_list() {
         assert!(looks_like_router(200, r#"{"object":"list","data":[{"id":"gweh"}]}"#));
-        assert!(looks_like_router(200, r#"{"data":[]}"#));
+        assert!(looks_like_router(200, r#"{"object":"list","data":[{"id":"gweh","owned_by":"combo"}]}"#));
+    }
+
+    #[test]
+    fn rejects_a_model_list_without_a_name() {
+        assert!(!looks_like_router(200, r#"{"data":[{"id":"gweh"}]}"#), "no object field");
+        assert!(!looks_like_router(200, r#"{"object":"list","data":[]}"#), "empty pool");
+        assert!(!looks_like_router(200, r#"{"object":"list","data":[{"name":"llama3"}]}"#), "ollama has no id");
+        assert!(!looks_like_router(200, r#"{"object":"list","data":[{"id":""}]}"#), "blank id");
     }
 
     #[test]
