@@ -7,18 +7,17 @@
   "maxHops": 4,
   "hopTries": 6,
   "hopGapMs": 4000,
-  "warpCli": "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe",
+  "warpCli": "",
   "egressUrl": "http://cloudflare.com/cdn-cgi/trace",
-  "turboFile": "C:/Users/<you>/AppData/Local/openhop/guard/turbo.json",
+  "turboFile": "%LOCALAPPDATA%/openhop/guard/turbo.json",
   "turboUrl": "https://openhop.cfd",
-  "routerDb": "C:/Users/<you>/AppData/Roaming/9router/db/data.sqlite",
+  "routerDb": "",
   "repo": "Seeyaa77/xyntate",
   "autoUpdate": true,
   "models": [
     "oc/deepseek-v4.1-flash-free",
     "a1/deepseek-v4.1-flash",
     "oc/big-pickle",
-    "oc/beam-free",
     "oc/mimo-v2.6-flash-free"
   ]
 }

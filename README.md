@@ -123,14 +123,34 @@ Missing or unparsable? The app writes a default one next to the exe and keeps th
 | `turboFile` | openhop's cached Turbo list, used when present; ignored when missing |
 | `turboUrl` | service the shared spent list is fetched from (`https://openhop.cfd`); `""` = local only |
 | `hopGapMs` | minimum spacing between automatic rotations |
-| `warpCli` | warp-cli.exe path |
+| `warpCli` | warp-cli.exe path; `""` = find it |
 | `egressUrl` | plain-http url used to read the current exit ip (the binary has no TLS stack) |
-| `routerDb` | 9router sqlite, read for the Usage tab |
+| `routerDb` | 9router sqlite, read for the Usage tab; `""` = find it |
 | `repo` | GitHub `owner/repo` releases are read from; `""` = never check |
 | `autoUpdate` | true = install a newer release while the proxy is idle |
 
 `config.json`, `usage.json`, `burned.json`, `xyntate.log` and the exe all live next to each other and are
-gitignored — only `config.example.json` is committed.
+gitignored - only `config.example.json` is committed.
+
+### Paths are found, not hardcoded
+
+`routerDb`, `warpCli` and `turboFile` point at other people's tools, so one machine's literal
+path is wrong everywhere else. At boot the app keeps a configured path only if the file is
+really there, otherwise it looks in the usual places - `%APPDATA%\9router\db\data.sqlite`,
+`%LOCALAPPDATA%\9router\...`, the global npm folder, `Program Files\Cloudflare\Cloudflare WARP`,
+`%LOCALAPPDATA%\openhop\guard\turbo.json` - and then for a folder named `9router` / `Cloudflare
+WARP` / `openhop` under your user folders. What it finds is logged and written back into
+`config.json`; if 9router is not installed yet the Usage tab says so and the app keeps looking.
+`HOP_ROUTER_DB`, `HOP_WARP_CLI` and `HOP_TURBO_FILE` beat everything, and `~` / `%APPDATA%`
+style variables work in any path.
+
+### Where it writes
+
+Runtime files sit next to the exe: `config.json`, `xyntate.log`, `usage.json`, `burned.json`,
+`update.json`. When that folder is read-only - a copy installed under `Program Files` - the app
+tests it at boot, logs, stats and the updater move to `%LOCALAPPDATA%\xyntate` instead, and the
+installer now installs per-user into `%LOCALAPPDATA%\Programs\xyntate` so this does not happen.
+An update in a read-only folder reports `run the setup exe to update` instead of failing silently.
 
 ## Build
 

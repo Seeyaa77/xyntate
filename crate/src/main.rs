@@ -29,6 +29,11 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 
+// Tool locations are found at boot instead of being one machine's literal paths.
+mod paths;
+// The 9router port is found the same way: probed, not assumed.
+mod router;
+
 const INSTANT_MS: u128 = 400;
 const EVENT_KEEP: usize = 200;
 
@@ -85,12 +90,12 @@ fn d_host() -> String { "127.0.0.1".into() }
 fn d_true() -> bool { true }
 fn d_max_hops() -> u32 { 4 }
 fn d_tries() -> u32 { 6 }
-fn d_turbo() -> String { "C:/Users/fakeg/AppData/Local/openhop/guard/turbo.json".into() }
+fn d_turbo() -> String { "%LOCALAPPDATA%/openhop/guard/turbo.json".into() }
 fn d_turbo_url() -> String { "https://openhop.cfd".into() }
 fn d_gap() -> u64 { 15000 }
-fn d_warp() -> String { "C:/Program Files/Cloudflare/Cloudflare WARP/warp-cli.exe".into() }
+fn d_warp() -> String { String::new() }
 fn d_egress() -> String { "http://cloudflare.com/cdn-cgi/trace".into() }
-fn d_sqlite() -> String { "C:/Users/fakeg/AppData/Roaming/9router/db/data.sqlite".into() }
+fn d_sqlite() -> String { String::new() }
 fn d_repo() -> String { "Seeyaa77/xyntate".into() }
 
 impl Config {
@@ -103,11 +108,28 @@ impl Config {
     }
 }
 
+/// Where the log, usage.json, burned.json and config.json live. Normally next to the exe, but a
+/// copy installed under Program Files cannot be written by a normal user, and the log, the stats
+/// and the updater all silently died there. Fall back to %LOCALAPPDATA%\xyntate in that case.
 fn base_dir() -> std::path::PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|x| x.to_path_buf()))
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
+    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|x| x.to_path_buf()))
+            .unwrap_or_else(|| std::path::PathBuf::from("."));
+        let probe = exe_dir.join(".xyntate-write-test");
+        if std::fs::write(&probe, b"x").is_ok() {
+            let _ = std::fs::remove_file(&probe);
+            return exe_dir;
+        }
+        let local = std::env::var("LOCALAPPDATA")
+            .map(|d| std::path::PathBuf::from(d).join("xyntate"))
+            .unwrap_or_else(|_| exe_dir.clone());
+        let _ = std::fs::create_dir_all(&local);
+        local
+    })
+    .clone()
 }
 
 impl Default for Config {
@@ -118,7 +140,7 @@ impl Default for Config {
             upstream: "http://127.0.0.1:20128/v1".into(),
             api_key: String::new(),
             // A fresh download has to be able to route before anyone edits a file.
-            models: vec!["oc/deepseek-v4.1-flash-free".into(), "a1/deepseek-v4.1-flash".into(), "oc/beam-free".into()],
+            models: vec!["oc/deepseek-v4.1-flash-free".into(), "a1/deepseek-v4.1-flash".into(), "oc/big-pickle".into()],
             model: None,
             force_model: true,
             max_hops: d_max_hops(),
@@ -146,8 +168,17 @@ fn save_config(cfg: &Config, path: &str) {
 fn load_config() -> Config {
     let path = std::env::var("HOP_CONFIG")
         .unwrap_or_else(|_| base_dir().join("config.json").to_string_lossy().to_string());
+    // The installer ships a config.json next to the exe; when runtime files live elsewhere, take
+    // that file once so an installed build keeps the pool and port it was packaged with.
+    if !std::path::Path::new(&path).exists() {
+        if let Some(shipped) = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("config.json"))) {
+            if shipped.exists() {
+                let _ = std::fs::copy(&shipped, &path);
+            }
+        }
+    }
     let log = base_dir().join("xyntate.log").to_string_lossy().to_string();
-    match std::fs::read_to_string(&path) {
+    let mut cfg = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<Config>(&text) {
             Ok(cfg) => cfg,
             Err(e) => {
@@ -164,7 +195,29 @@ fn load_config() -> Config {
             log_line(&log, &format!("no config at {path}; wrote a default one"));
             cfg
         }
+    };
+
+    // Paths in the file were written for one machine. Keep a value that still resolves,
+    // find the rest, and remember what was found so the file shows it next boot.
+    let (db_before, warp_before, turbo_before) = (cfg.router_db.clone(), cfg.warp_cli.clone(), cfg.turbo_file.clone());
+    cfg.router_db = paths::router_db(&cfg.router_db);
+    cfg.warp_cli = paths::warp_cli(&cfg.warp_cli);
+    cfg.turbo_file = paths::turbo_file(&cfg.turbo_file);
+    if cfg.router_db.is_empty() {
+        log_line(&log, "9router database not found (looked in %APPDATA%, %LOCALAPPDATA%, %USERPROFILE%); usage stays empty, set routerDb in config.json to point at it");
+    } else if cfg.router_db != db_before {
+        log_line(&log, &format!("9router database found at {}", cfg.router_db));
     }
+    if cfg.warp_cli != warp_before && !cfg.warp_cli.is_empty() {
+        log_line(&log, &format!("warp-cli found at {}", cfg.warp_cli));
+    }
+    if cfg.turbo_file != turbo_before {
+        log_line(&log, &format!("turbo list path is {}", cfg.turbo_file));
+    }
+    if cfg.router_db != db_before || cfg.warp_cli != warp_before || cfg.turbo_file != turbo_before {
+        save_config(&cfg, &path);
+    }
+    cfg
 }
 
 /// Nothing else can report a crash: the release has no console.
@@ -286,6 +339,8 @@ struct App {
     cfg: Config,
     pool: Vec<String>,
     http: reqwest::Client,
+    /// The 9router base url in use, found by probing at boot and again if it goes away.
+    router: router::Router,
     stats: Mutex<Stats>,
     events: Mutex<VecDeque<Event>>,
     real: Mutex<Value>,
@@ -857,6 +912,9 @@ async fn hop_run(app: &App, reason: &str) -> bool {
 // ---------------------------------------------------------------- 9router usage
 
 fn router_usage(path: &str) -> Value {
+    if path.trim().is_empty() {
+        return json!({ "error": "9router database not found (set routerDb in config.json, or install 9router)" });
+    }
     // usageHistory timestamps are UTC ISO; a local-midnight filter silently drops the
     // current evening's rows, so the window is a rolling 24h instead.
     let since = (chrono::Utc::now() - chrono::Duration::hours(24)).format("%Y-%m-%dT%H:%M:%S").to_string();
@@ -992,7 +1050,8 @@ async fn state(State(app): State<Arc<App>>) -> Response {
         "version": env!("CARGO_PKG_VERSION"),
         "update": update_json(&app),
         "config": {
-            "upstream": app.cfg.upstream,
+            "upstream": app.router.url(),
+            "upstreamConfigured": app.cfg.upstream,
             "maxHops": app.cfg.max_hops,
             "hopGapMs": app.cfg.hop_gap_ms,
             "hopTries": app.cfg.hop_tries,
@@ -1280,8 +1339,15 @@ fn swap_exe(app: &App) -> Result<String, String> {
     if url.is_empty() {
         return Err("no release url".into());
     }
-    app.update.lock().unwrap().state = "downloading".into();
     let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    // A running image can be renamed, but only inside a folder this user may write.
+    let probe = exe.with_file_name(".xyntate-write-test");
+    let writable = std::fs::write(&probe, b"x").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    if !writable {
+        return Err("this copy sits in a folder a normal user cannot write, so it cannot replace itself - run the setup exe to update".into());
+    }
+    app.update.lock().unwrap().state = "downloading".into();
     let new = exe.with_file_name("xyntate.new.exe");
     let _ = std::fs::remove_file(&new);
     let dl = std::process::Command::new("curl.exe")
@@ -1495,13 +1561,26 @@ async fn chat(State(app): State<Arc<App>>, body: Bytes) -> Response {
         let ip = app.ip_key();
         let started = std::time::Instant::now();
 
-        let sent = app
+        // 9router can come back on a different port. One relocation try per failed connect,
+        // rate limited inside relocate(), before calling it unreachable.
+        let mut sent = app
             .http
-            .post(format!("{}/chat/completions", app.cfg.upstream))
+            .post(format!("{}/chat/completions", app.router.url()))
             .bearer_auth(&app.cfg.api_key)
             .json(&req)
             .send()
             .await;
+        if sent.is_err() && app.router.relocate(&app.http, &app.cfg.upstream, app.cfg.port, &app.cfg.api_key).await {
+            let moved = app.router.url();
+            app.log(&format!("ROUTER 9router moved to {moved}"));
+            sent = app
+                .http
+                .post(format!("{moved}/chat/completions"))
+                .bearer_auth(&app.cfg.api_key)
+                .json(&req)
+                .send()
+                .await;
+        }
 
         let resp = match sent {
             Ok(r) => r,
@@ -1647,6 +1726,7 @@ async fn serve() {
         cfg: cfg.clone(),
         pool,
         http: reqwest::Client::builder().timeout(Duration::from_secs(600)).build().expect("http client"),
+        router: router::Router::new(&cfg.upstream),
         stats: Mutex::new(stats),
         events: Mutex::new(VecDeque::new()),
         real: Mutex::new(Value::Null),
@@ -1666,11 +1746,23 @@ async fn serve() {
         update: Mutex::new(Upd::default()),
     });
 
+    // Probe before the first request: a moved 9router must not look like a dead network.
+    match app.router.discover(&app.http, &app.cfg.upstream, app.cfg.port, &app.cfg.api_key).await {
+        Some(found) => {
+            let configured = app.cfg.upstream.trim_end_matches('/').to_string();
+            app.log(&format!("ROUTER 9router at {found}"));
+            if found != configured {
+                app.log(&format!("ROUTER config says {configured}, using what answered"));
+            }
+        }
+        None => app.log(&format!("ROUTER no 9router answered; using {}", app.router.url())),
+    }
+
     *app.egress.lock().unwrap() = egress_ip(&app).await;
     refresh_warp(&app).await;
     app.log(&format!(
         "xyntate on http://{}:{}/v1 -> {} pool={:?} egress={}",
-        cfg.host, cfg.port, cfg.upstream, app.pool,
+        cfg.host, cfg.port, app.router.url(), app.pool,
         app.egress.lock().unwrap().clone()
     ));
 
@@ -1686,10 +1778,20 @@ async fn serve() {
         // touches this proxy (pi, opencode pointed straight at 9router).
         let app = app.clone();
         tokio::spawn(async move {
+            let mut db = app.cfg.router_db.clone();
+            let mut ticks = 0u64;
             loop {
                 tokio::time::sleep(Duration::from_millis(2000)).await;
-                let db = app.cfg.router_db.clone();
-                if let Ok(v) = tokio::task::spawn_blocking(move || router_usage(&db)).await {
+                ticks += 1;
+                if db.is_empty() && ticks % 15 == 0 {
+                    // 9router is often started after us; look again for its database.
+                    db = paths::router_db("");
+                    if !db.is_empty() {
+                        app.log(&format!("9router database found at {db}"));
+                    }
+                }
+                let d = db.clone();
+                if let Ok(v) = tokio::task::spawn_blocking(move || router_usage(&d)).await {
                     *app.real.lock().unwrap() = v;
                 }
             }
@@ -1785,7 +1887,9 @@ mod gui {
     const BORDER: Color32 = Color32::from_rgb(34, 39, 47);
     const TEXT: Color32 = Color32::from_rgb(232, 236, 242);
     const DIM: Color32 = Color32::from_rgb(152, 162, 176);
-    const MUTE: Color32 = Color32::from_rgb(100, 109, 122);
+    // 4.9:1 on BG and 4.6:1 on CARD, so 10-11px captions stay legible (WCAG AA).
+    const MUTE: Color32 = Color32::from_rgb(138, 148, 161);
+    const DISABLED: Color32 = Color32::from_rgb(92, 100, 111);
     const OK: Color32 = Color32::from_rgb(88, 214, 146);
     const LIMIT: Color32 = Color32::from_rgb(242, 180, 78);
     const FAIL: Color32 = Color32::from_rgb(240, 116, 108);
@@ -1810,6 +1914,9 @@ mod gui {
     struct Shared {
         state: Option<Value>,
         err: String,
+        /// Unix seconds of the last good poll, so a dropped poll can show "stale" instead of
+        /// blanking every card to zero.
+        ok_at: i64,
         hop_busy: bool,
         warp_step: String,
     }
@@ -1844,7 +1951,14 @@ mod gui {
             Box::new(move |cc| {
                 fonts(&cc.egui_ctx);
                 theme(&cc.egui_ctx);
-                Ok(Box::new(Win { shared, tx, tab: Tab::Live, copied: None }) as Box<dyn eframe::App>)
+                Ok(Box::new(Win {
+                    shared,
+                    tx,
+                    tab: Tab::Live,
+                    copied: None,
+                    endpoint: format!("http://{}:{}/v1", cfg.host, cfg.port),
+                    dismissed_update: None,
+                }) as Box<dyn eframe::App>)
             }),
         );
     }
@@ -1879,8 +1993,16 @@ mod gui {
         v.window_fill = BG;
         v.extreme_bg_color = Color32::from_rgb(10, 12, 15);
         v.faint_bg_color = CARD;
-        v.override_text_color = Some(TEXT);
+        // No global text override: it also paints disabled widgets in full brightness, which
+        // made busy buttons look clickable. Each widget state carries its own colour instead.
+        v.override_text_color = None;
         v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.noninteractive.weak_bg_fill = Color32::from_rgb(22, 26, 32);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, TEXT);
+        v.widgets.open.fg_stroke = Stroke::new(1.0, TEXT);
         v.widgets.inactive.weak_bg_fill = Color32::from_rgb(28, 32, 39);
         v.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 46, 55);
         v.widgets.active.weak_bg_fill = Color32::from_rgb(52, 60, 71);
@@ -1952,10 +2074,11 @@ mod gui {
                     let mut s = shared.lock().unwrap();
                     s.state = Some(v);
                     s.err.clear();
+                    s.ok_at = now();
                 }
                 Err(e) => {
+                    // Keep the last snapshot: one missed poll is not an empty proxy.
                     let mut s = shared.lock().unwrap();
-                    s.state = None;
                     s.err = e.to_string();
                 }
             }
@@ -2074,15 +2197,20 @@ mod gui {
     }
 
     fn support_button(ui: &mut egui::Ui) {
-        let (rect, resp) = ui.allocate_exact_size(egui::vec2(86.0, 24.0), egui::Sense::click());
+        // Focusable and keyboard-activatable: a painted box with Sense::click alone cannot be
+        // reached with Tab, which made the only outbound link mouse-only.
+        let (rect, resp) = ui.allocate_exact_size(
+            egui::vec2(86.0, 24.0),
+            egui::Sense::click(),
+        );
         let hot = Color32::from_rgb(255, 108, 148);
-        let col = if resp.hovered() { hot } else { Color32::from_rgb(219, 86, 124) };
+        let col = if resp.hovered() || resp.has_focus() { hot } else { Color32::from_rgb(219, 86, 124) };
         let bg = if resp.hovered() { Color32::from_rgb(41, 24, 31) } else { Color32::from_rgb(32, 21, 27) };
         ui.painter().rect(
             rect,
             CornerRadius::same(7),
             bg,
-            Stroke::new(1.0, col.gamma_multiply(0.5)),
+            Stroke::new(if resp.has_focus() { 2.0 } else { 1.0 }, if resp.has_focus() { hot } else { col.gamma_multiply(0.5) }),
             egui::StrokeKind::Inside,
         );
         heart(ui.painter(), rect.left_center() + egui::vec2(14.0, 0.0), 5.4, col);
@@ -2096,10 +2224,11 @@ mod gui {
         if resp.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        if resp.clicked() {
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space));
+        if resp.clicked() || (resp.has_focus() && enter) {
             open_url(SUPPORT_URL);
         }
-        resp.on_hover_text("support this project · saweria.co/skirtorc");
+        resp.on_hover_text("support this project - saweria.co/skirtorc");
     }
 
     fn cap(ui: &mut egui::Ui, text: &str) {
@@ -2129,6 +2258,99 @@ mod gui {
         let mut filled = rect;
         filled.set_width((width * frac.clamp(0.0, 1.0)).max(2.0));
         ui.painter().rect_filled(filled, CornerRadius::same(3), color);
+    }
+
+    /// Indeterminate progress: a band sliding along a track. A WARP reconnect has no stage
+    /// percentages to report, so the old elapsed/70s fill was guessing; this admits it.
+    fn pulse(ui: &mut egui::Ui, color: Color32, width: f32, time: f32) {
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width.max(60.0), 4.0), egui::Sense::hover());
+        let p = ui.painter().with_clip_rect(rect);
+        p.rect_filled(rect, CornerRadius::same(2), color.gamma_multiply(0.20));
+        let seg = (rect.width() * 0.32).clamp(36.0, 150.0);
+        let x = rect.left() - seg + (time * 0.55).fract() * (rect.width() + seg);
+        let band = egui::Rect::from_min_max(egui::pos2(x, rect.top()), egui::pos2(x + seg, rect.bottom()));
+        p.rect_filled(band.intersect(rect), CornerRadius::same(2), color);
+    }
+
+    /// The version you run, the version github publishes, and the click that closes the gap.
+    /// Every press re-checks the release, so a stale "latest" cannot hide a fresh build.
+    fn version_chip(ui: &mut egui::Ui, u: &Value, ver: &str, tx: &Sender<Cmd>) {
+        let ready = u.get("available").and_then(Value::as_bool).unwrap_or(false);
+        let busy = u.get("state").and_then(Value::as_str).unwrap_or("");
+        let latest = u.get("latest").and_then(Value::as_str).unwrap_or("");
+        let err = u.get("error").and_then(Value::as_str).unwrap_or("");
+        let checked = u.get("checked").and_then(Value::as_i64).unwrap_or(0);
+        let (text, fill, col, stroke, hover) = if ready {
+            (
+                format!("Update to {latest}"),
+                LIMIT,
+                BG,
+                Stroke::NONE,
+                format!("you run v{ver}. click to download {latest} and restart"),
+            )
+        } else if !busy.is_empty() {
+            (
+                format!("{busy} {latest}"),
+                CARD2,
+                LIMIT,
+                Stroke::new(1.0, BORDER),
+                "installing. the proxy restarts itself when the swap is done".to_string(),
+            )
+        } else if checked == 0 {
+            (
+                format!("v{ver}"),
+                CARD2,
+                MUTE,
+                Stroke::new(1.0, BORDER),
+                "asking github for the newest release".to_string(),
+            )
+        } else if !err.is_empty() {
+            (
+                format!("v{ver}  github?"),
+                CARD2,
+                MUTE,
+                Stroke::new(1.0, BORDER),
+                format!("last check failed: {} (click to try again)", short(err, 140)),
+            )
+        } else {
+            (
+                format!("v{ver}  latest"),
+                CARD2,
+                OK,
+                Stroke::new(1.0, BORDER),
+                format!("newest release is {latest}, checked {} ago (click to check again)", ago(checked)),
+            )
+        };
+        let btn = egui::Button::new(RichText::new(text).size(11.5).strong().color(col)).fill(fill).stroke(stroke);
+        let resp = ui.add(btn).on_hover_text(hover);
+        if resp.clicked() {
+            let _ = tx.send(Cmd::Update);
+        }
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+    }
+
+    /// A secondary button whose text really dims when it cannot be pressed. The theme used to
+    /// override every text colour, which left busy buttons looking live.
+    fn act(ui: &mut egui::Ui, enabled: bool, label: &str, size: f32) -> egui::Response {
+        let text = RichText::new(label).size(size).color(if enabled { TEXT } else { DISABLED });
+        let btn = egui::Button::new(text)
+            .fill(if enabled { Color32::from_rgb(28, 32, 39) } else { Color32::from_rgb(19, 22, 27) })
+            .stroke(Stroke::new(1.0, if enabled { BORDER } else { Color32::from_rgb(26, 30, 37) }));
+        ui.add_enabled(enabled, btn)
+    }
+
+    /// Inline copy action with a short confirmation, for the endpoint and for exit ips.
+    fn copy_chip(ui: &mut egui::Ui, text: &str, label: &str, key: &str, copied: &mut Option<(String, f64)>) {
+        let btn = egui::Button::new(RichText::new(label).size(10.5).color(MUTE)).frame(false);
+        if ui.add(btn).on_hover_text("copy").clicked() {
+            ui.ctx().copy_text(text.to_string());
+            *copied = Some((key.to_string(), now() as f64));
+        }
+        if copied.as_ref().map(|(k, t)| k == key && now() as f64 - t < 1.6).unwrap_or(false) {
+            ui.label(RichText::new("copied").size(10.5).color(OK));
+        }
     }
 
     /// Fixed-size card: exact allocation, painted background, child ui for the text, so a
@@ -2169,6 +2391,10 @@ mod gui {
         tx: Sender<Cmd>,
         tab: Tab,
         copied: Option<(String, f64)>,
+        /// Where a client points at, shown verbatim in the top strip.
+        endpoint: String,
+        /// Tag the user hid the "new build" strip for. The header chip still offers it.
+        dismissed_update: Option<String>,
     }
 
     impl eframe::App for Win {
@@ -2176,11 +2402,25 @@ mod gui {
             let ctx = ui.ctx().clone();
             ctx.request_repaint_after(Duration::from_millis(200));
             let time = ctx.input(|i| i.time) as f32;
-            let (state, err, hop_busy, warp_step) = {
+            let (state, err, ok_at, hop_busy, warp_step) = {
                 let s = self.shared.lock().unwrap();
-                (s.state.clone(), s.err.clone(), s.hop_busy, s.warp_step.clone())
+                (s.state.clone(), s.err.clone(), s.ok_at, s.hop_busy, s.warp_step.clone())
             };
             let tx = self.tx.clone();
+
+            // alt+1..4 jumps between tabs, so the window is usable without the mouse.
+            if ctx.input(|i| i.modifiers.alt) {
+                for (key, tab) in [
+                    (egui::Key::Num1, Tab::Live),
+                    (egui::Key::Num2, Tab::Usage),
+                    (egui::Key::Num3, Tab::Ip),
+                    (egui::Key::Num4, Tab::Warp),
+                ] {
+                    if ctx.input(|i| i.key_pressed(key)) {
+                        self.tab = tab;
+                    }
+                }
+            }
 
             let st = state.as_ref().and_then(|v| v.get("stats").cloned()).unwrap_or(Value::Null);
             let hop = state.as_ref().and_then(|v| v.get("hop").cloned()).unwrap_or(Value::Null);
@@ -2190,18 +2430,47 @@ mod gui {
             let hop_started = hop.get("started").and_then(Value::as_i64).unwrap_or(0);
             let hop_elapsed = if hop_running && hop_started > 0 { (now() - hop_started).max(0) } else { 0 };
 
+            let update = state.as_ref().and_then(|v| v.get("update")).cloned().unwrap_or(Value::Null);
+            let up_ready = update.get("available").and_then(Value::as_bool).unwrap_or(false);
+            let up_state = update.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+            let up_latest = update.get("latest").and_then(Value::as_str).unwrap_or("").to_string();
+            let ver = state
+                .as_ref()
+                .and_then(|v| v.get("version"))
+                .and_then(Value::as_str)
+                .unwrap_or(env!("CARGO_PKG_VERSION"))
+                .to_string();
+            let stale = state.is_some() && !err.is_empty();
+            let stale_age = if stale { (now() - ok_at).max(0) } else { 0 };
+
+            // Header: brand, tabs, then the two actions that matter. Everything that used to
+            // crowd this row (subtitle, exit ip, hop step) moved to the strip below, so nothing
+            // clips at the 980px minimum width.
             egui::Panel::top("head").show(ui, |ui| {
-                ui.add_space(10.0);
+                let narrow = ui.available_width() < 1080.0;
+                ui.add_space(9.0);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    dot(ui, if state.is_some() { OK } else { FAIL }, time);
-                    ui.label(RichText::new("xyntate").size(19.0).strong().color(TEXT));
-                    ui.label(RichText::new("failover proxy").size(10.5).color(MUTE));
-                    ui.add_space(16.0);
-                    for (tab, name) in [(Tab::Live, "Live"), (Tab::Usage, "Usage"), (Tab::Ip, "IP"), (Tab::Warp, "Cloudflare")] {
+                    dot(ui, if stale { LIMIT } else if state.is_some() { OK } else { FAIL }, time);
+                    ui.label(RichText::new("xyntate").size(18.0).strong().color(TEXT));
+                    if !narrow {
+                        ui.label(RichText::new("failover proxy").size(10.5).color(MUTE));
+                    }
+                    ui.add_space(if narrow { 8.0 } else { 18.0 });
+                    for (i, (tab, name)) in [
+                        (Tab::Live, "Live"),
+                        (Tab::Usage, "Usage"),
+                        (Tab::Ip, "IP"),
+                        (Tab::Warp, "Cloudflare"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
                         let on = self.tab == tab;
                         let text = RichText::new(name).size(13.0).color(if on { TEXT } else { MUTE });
-                        let r = ui.add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(Stroke::NONE));
+                        let r = ui
+                            .add(egui::Button::new(text).fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
+                            .on_hover_text(format!("alt+{}", i + 1));
                         if r.clicked() {
                             self.tab = tab;
                         }
@@ -2221,77 +2490,108 @@ mod gui {
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.add_space(12.0);
-                        support_button(ui);
-                        let label = if hop_running { format!("Rotating… {hop_elapsed}s") } else { "Rotate IP".to_string() };
-                        let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(BG))
-                            .fill(if hop_running { ACCENT.gamma_multiply(0.45) } else { ACCENT })
-                            .stroke(Stroke::NONE);
-                        if ui.add_enabled(!hop_running, btn).clicked() {
+                        version_chip(ui, &update, &ver, &tx);
+                        ui.add_space(6.0);
+                        let label = if hop_running { format!("Rotating  {}s", hop_elapsed) } else { "New exit".to_string() };
+                        let btn = egui::Button::new(
+                            RichText::new(label).size(12.5).strong().color(if hop_running { DISABLED } else { BG }),
+                        )
+                        .fill(if hop_running { ACCENT.gamma_multiply(0.16) } else { ACCENT })
+                        .stroke(Stroke::NONE);
+                        if ui
+                            .add_enabled(!hop_running, btn)
+                            .on_hover_text("rotate the cloudflare warp exit ip now")
+                            .clicked()
+                        {
                             let _ = tx.send(Cmd::Hop);
                         }
-                        if !err.is_empty() && ui.button("Start proxy").clicked() {
-                            let _ = tx.send(Cmd::StartProxy);
-                        }
-                        {
-                            // One button: the version you run, the version that is published, and
-                            // the click that closes the gap. It re-checks on every press, so a
-                            // stale "latest" cannot hide a fresh release.
-                            let u = state.as_ref().and_then(|v| v.get("update")).cloned().unwrap_or(Value::Null);
-                            let busy = u.get("state").and_then(Value::as_str).unwrap_or("");
-                            let ready = u.get("available").and_then(Value::as_bool).unwrap_or(false);
-                            let latest = u.get("latest").and_then(Value::as_str).unwrap_or("").to_string();
-                            let err = u.get("error").and_then(Value::as_str).unwrap_or("");
-                            let checked = u.get("checked").and_then(Value::as_i64).unwrap_or(0);
-                            let ver = state.as_ref().and_then(|v| v.get("version")).and_then(Value::as_str).unwrap_or(env!("CARGO_PKG_VERSION"));
-                            // A failed check is a footnote, never the headline: the button keeps
-                            // naming the build it runs, and the reason sits in the tooltip.
-                            let (text, fill, col, hover) = if ready {
-                                (format!("v{ver}  →  {latest}"), LIMIT, BG, "download the new build and restart".to_string())
-                            } else if !busy.is_empty() {
-                                (format!("v{ver}  ·  {busy}"), CARD2, LIMIT, "installing".to_string())
-                            } else if checked == 0 {
-                                (format!("v{ver}  ·  checking…"), CARD2, MUTE, "asking github for the newest release".to_string())
-                            } else if !err.is_empty() {
-                                (format!("v{ver}  ·  offline"), CARD2, MUTE, format!("last check failed: {} · click to try again", short(err, 140)))
+                        ui.add_space(6.0);
+                        support_button(ui);
+                    });
+                });
+                ui.add_space(9.0);
+            });
+
+            // A new build gets its own line, not a corner hint: it is the one thing a user
+            // must not miss, and it carries both the version pair and the action.
+            if (up_ready && self.dismissed_update.as_deref() != Some(up_latest.as_str())) || !up_state.is_empty() {
+                let mut later = false;
+                egui::Panel::top("updatebar").show(ui, |ui| {
+                    Frame::NONE.fill(LIMIT.gamma_multiply(0.10)).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            if up_state.is_empty() {
+                                ui.label(RichText::new("build on github").size(11.5).strong().color(LIMIT));
+                                ui.label(RichText::new(format!("{up_latest} is out, you run v{ver}")).size(11.5).color(TEXT));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.add_space(12.0);
+                                    let go = egui::Button::new(RichText::new("Download & restart").size(11.5).strong().color(BG))
+                                        .fill(LIMIT)
+                                        .stroke(Stroke::NONE);
+                                    if ui
+                                        .add(go)
+                                        .on_hover_text("replace this exe with the published one, keep the old copy as xyntate.old.exe")
+                                        .clicked()
+                                    {
+                                        let _ = tx.send(Cmd::Update);
+                                    }
+                                    ui.add_space(4.0);
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("Later").size(11.5).color(MUTE)).frame(false))
+                                        .clicked()
+                                    {
+                                        later = true;
+                                    }
+                                });
                             } else {
-                                (format!("v{ver}  ·  latest"), CARD2, OK, format!("newest release is {latest}, checked {} ago · click to check again", ago(checked)))
-                            };
-                            let btn = egui::Button::new(RichText::new(text).size(11.5).strong().color(col))
-                                .fill(fill)
-                                .stroke(if ready { Stroke::NONE } else { Stroke::new(1.0, BORDER) });
-                            if ui.add(btn).on_hover_text(hover).clicked() {
-                                let _ = tx.send(Cmd::Update);
+                                ui.label(RichText::new(format!("installing {up_latest}")).size(11.5).strong().color(LIMIT));
+                                ui.label(RichText::new("proxy restarts itself, this window reconnects").size(11.5).color(DIM));
+                                pulse(ui, LIMIT, 120.0, time);
                             }
-                        }
+                        });
+                        ui.add_space(6.0);
+                    });
+                });
+                if later {
+                    self.dismissed_update = Some(up_latest.clone());
+                }
+            }
+
+            // One strip for the things a client needs: the endpoint you point at, and the
+            // live exit. It replaced the 10.5px footer hint nobody could copy.
+            egui::Panel::top("bar").exact_size(32.0).show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("client").size(10.0).color(MUTE));
+                    ui.label(RichText::new(self.endpoint.clone()).monospace().size(11.5).color(ACCENT));
+                    copy_chip(ui, &self.endpoint, "copy", "endpoint", &mut self.copied);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(12.0);
                         if hop_running {
                             let step = hop.get("step").and_then(Value::as_str).unwrap_or("starting");
-                            ui.label(RichText::new(short(step, 34)).size(11.5).color(LIMIT));
-                        } else if let Some(v) = &state {
-                            let ip = v.get("egress").and_then(Value::as_str).unwrap_or("");
+                            ui.label(RichText::new(format!("{}  {}s", short(step, 26), hop_elapsed)).size(11.0).color(LIMIT));
+                            pulse(ui, LIMIT, 110.0, time);
+                        } else if let Some(v) = state.as_ref() {
                             let warp = v.get("warp").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
                             let on = warp.contains("connected");
                             pill(ui, if on { "warp on" } else { "warp off" }, if on { OK } else { FAIL });
-                            ui.label(RichText::new(ip).monospace().size(12.0).color(ACCENT));
+                            let ip = v.get("egress").and_then(Value::as_str).unwrap_or("");
+                            if !ip.is_empty() {
+                                ui.label(RichText::new(ip).monospace().size(11.5).color(ACCENT));
+                            }
+                            if stale {
+                                pill(ui, &format!("reconnecting  {}", ago(stale_age)), LIMIT);
+                            }
                         } else {
                             pill(ui, "proxy offline", FAIL);
+                            if ui.button(RichText::new("Start proxy").size(11.5)).clicked() {
+                                let _ = tx.send(Cmd::StartProxy);
+                            }
                         }
                     });
                 });
-                if !err.is_empty() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        ui.label(RichText::new(format!("proxy offline — {}", short(&err, 90))).size(11.5).color(FAIL));
-                    });
-                }
-                if hop_running {
-                    ui.add_space(4.0);
-                    ui.horizontal(|ui| {
-                        ui.add_space(12.0);
-                        let frac = (hop_elapsed as f32 / 70.0).clamp(0.02, 1.0);
-                        bar(ui, frac, LIMIT, ui.available_width() - 12.0);
-                    });
-                }
-                ui.add_space(10.0);
             });
 
             egui::Panel::top("stats").show(ui, |ui| {
@@ -2472,25 +2772,42 @@ mod gui {
 
     fn traffic(ui: &mut egui::Ui, state: &Option<Value>, _time: f32) {
         ui.add_space(10.0);
+        let events = state.as_ref().and_then(|v| v.get("events")).and_then(Value::as_array).cloned().unwrap_or_default();
+        let widths = [62.0f32, 196.0, 54.0, 54.0, 70.0, 52.0, 44.0];
+
         ui.horizontal(|ui| {
             ui.add_space(12.0);
             ui.label(RichText::new("LIVE TRAFFIC").size(11.0).strong().color(TEXT));
-            ui.label(RichText::new("through the proxy · newest first").size(11.0).color(MUTE));
+            let sub = if events.len() > 200 {
+                format!("newest 200 of {} events", events.len())
+            } else {
+                format!("{} events, newest first", events.len())
+            };
+            ui.label(RichText::new(sub).size(11.0).color(MUTE));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.add_space(12.0);
+                if !events.is_empty() {
+                    let ok = events
+                        .iter()
+                        .filter(|e| e.get("kind").and_then(Value::as_str).unwrap_or("ok") == "ok")
+                        .count();
+                    ui.label(RichText::new(format!("{} ok / {} limited or failed", ok, events.len() - ok)).size(10.5).color(MUTE));
+                }
+            });
         });
         ui.add_space(6.0);
 
-        let widths = [62.0f32, 196.0, 54.0, 54.0, 70.0, 52.0, 44.0];
-        let head = vec![
-            ("time".to_string(), MUTE, false),
-            ("model".to_string(), MUTE, false),
-            ("in".to_string(), MUTE, false),
-            ("out".to_string(), MUTE, false),
-            ("result".to_string(), MUTE, false),
-            ("took".to_string(), MUTE, false),
-            ("ago".to_string(), MUTE, false),
-        ];
         ui.horizontal(|ui| {
             ui.add_space(12.0);
+            let head = vec![
+                ("time".to_string(), MUTE, false),
+                ("model".to_string(), MUTE, false),
+                ("in".to_string(), MUTE, false),
+                ("out".to_string(), MUTE, false),
+                ("result".to_string(), MUTE, false),
+                ("took".to_string(), MUTE, false),
+                ("ago".to_string(), MUTE, false),
+            ];
             row(ui, &widths, head);
         });
         ui.add_space(4.0);
@@ -2500,17 +2817,22 @@ mod gui {
         });
         ui.add_space(2.0);
 
-        let events = state.as_ref().and_then(|v| v.get("events")).and_then(Value::as_array).cloned().unwrap_or_default();
         if events.is_empty() {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("waiting for traffic — send a prompt").size(12.5).color(MUTE));
+                ui.label(RichText::new("waiting for traffic - send a prompt").size(12.5).color(MUTE));
             });
             return;
         }
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, e) in events.iter().enumerate() {
+
+        // Fixed row height plus show_rows: only the visible slice is laid out, so a long
+        // session no longer rebuilds hundreds of rows on every frame.
+        let rows = events.len().min(200);
+        const ROW: f32 = 24.0;
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW, rows, |ui, range| {
+            for i in range {
+                let e = &events[i];
                 let kind = e.get("kind").and_then(Value::as_str).unwrap_or("ok");
                 let (color, status) = match kind {
                     "limit" => (LIMIT, "limit"),
@@ -2530,7 +2852,11 @@ mod gui {
                 };
                 let model = e.get("model").and_then(Value::as_str).unwrap_or("");
                 let note = e.get("note").and_then(Value::as_str).unwrap_or("");
-                let model_cell = if note.is_empty() { short(model, 30) } else { format!("{} · {}", short(model, 22), short(note, 8)) };
+                let model_cell = if note.is_empty() {
+                    short(model, 30)
+                } else {
+                    format!("{}  {}", short(model, 22), short(note, 8))
+                };
                 let cells = vec![
                     (clock(t), MUTE, true),
                     (model_cell, TEXT, true),
@@ -2540,13 +2866,20 @@ mod gui {
                     (format!("{:.1}s", num(e, "ms") / 1000.0), MUTE, false),
                     (ago(t), MUTE, false),
                 ];
-                Frame::NONE
-                    .fill(tint)
-                    .corner_radius(CornerRadius::same(7))
-                    .inner_margin(Margin::symmetric(10, 4))
-                    .show(ui, |ui| {
-                        row(ui, &widths, cells);
-                    });
+                let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
+                if tint != Color32::TRANSPARENT {
+                    ui.painter().rect_filled(rect.shrink2(egui::vec2(0.0, 1.0)), CornerRadius::same(6), tint);
+                }
+                if !note.is_empty() || !model.is_empty() {
+                    let tip = if note.is_empty() { model.to_string() } else { format!("{model}\n{note}") };
+                    let _ = resp.on_hover_text(tip);
+                }
+                let mut inner = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(rect.shrink2(egui::vec2(10.0, 4.0)))
+                        .layout(Layout::left_to_right(Align::Center)),
+                );
+                row(&mut inner, &widths, cells);
             }
         });
     }
@@ -2782,29 +3115,26 @@ mod gui {
                         });
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            let label = if busy { "Rotating…".to_string() } else { "Rotate IP".to_string() };
-                            let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(BG))
-                                .fill(if busy { ACCENT.gamma_multiply(0.45) } else { ACCENT })
+                            let label = if busy { "Rotating…".to_string() } else { "New exit".to_string() };
+                            let btn = egui::Button::new(RichText::new(label).size(12.5).strong().color(if busy { DISABLED } else { BG }))
+                                .fill(if busy { ACCENT.gamma_multiply(0.16) } else { ACCENT })
                                 .stroke(Stroke::NONE);
                             if ui.add_enabled(!busy, btn).clicked() {
                                 let _ = tx.send(Cmd::Hop);
                             }
-                            if ui.add_enabled(installed && !on, egui::Button::new("Connect WARP")).clicked() {
+                            if act(ui, installed && !on, "Connect WARP", 12.0).clicked() {
                                 let _ = tx.send(Cmd::Warp("connect"));
                             }
-                            if ui.add_enabled(installed && on, egui::Button::new("Disconnect")).clicked() {
+                            if act(ui, installed && on, "Disconnect", 12.0).clicked() {
                                 let _ = tx.send(Cmd::Warp("disconnect"));
                             }
-                            if ui.add_enabled(installed, egui::Button::new("Refresh")).clicked() {
+                            if act(ui, installed, "Refresh", 12.0).clicked() {
                                 let _ = tx.send(Cmd::Warp("status"));
                             }
-                            let flash = copied.as_ref().map(|(_, t)| now() as f64 - t < 1.5).unwrap_or(false);
-                            if ui.button("Copy IP").clicked() && !ip.is_empty() {
-                                ui.ctx().copy_text(ip.clone());
-                                *copied = Some(("ip".to_string(), now() as f64));
-                            }
-                            if flash {
-                                ui.label(RichText::new("copied").size(11.5).color(OK));
+                            if ip.is_empty() {
+                                ui.label(RichText::new("no ip yet").size(10.5).color(MUTE));
+                            } else {
+                                copy_chip(ui, &ip, "Copy IP", "ip", copied);
                             }
                         });
                         if !step.is_empty() || busy {
@@ -2812,10 +3142,8 @@ mod gui {
                             let s = if !step.is_empty() { step.to_string() } else { hop.get("step").and_then(Value::as_str).unwrap_or("starting").to_string() };
                             ui.label(RichText::new(short(&s, 80)).size(11.0).color(if busy { LIMIT } else { DIM }));
                             if busy {
-                                let started = hop.get("started").and_then(Value::as_i64).unwrap_or(0);
-                                let elapsed = if started > 0 { (now() - started).max(0) } else { 0 };
                                 ui.add_space(4.0);
-                                bar(ui, (elapsed as f32 / 70.0).clamp(0.02, 1.0), LIMIT, (ui.available_width() - 4.0).max(120.0));
+                                pulse(ui, LIMIT, (ui.available_width() - 4.0).max(120.0), time);
                             }
                         }
                     });
@@ -2901,6 +3229,7 @@ mod gui {
         let installing = job.get("running").and_then(Value::as_bool).unwrap_or(false);
         let job_step = job.get("step").and_then(Value::as_str).unwrap_or("");
         let on = status.to_ascii_lowercase().contains("connected");
+        let hop_busy = v.get("hop").and_then(|h| h.get("running")).and_then(Value::as_bool).unwrap_or(false);
 
         ui.add_space(10.0);
         ui.horizontal(|ui| {
@@ -2920,17 +3249,26 @@ mod gui {
                     ui.label(RichText::new(format!("exit ip  {}", if ip.is_empty() { "unknown" } else { ip })).monospace().size(12.0).color(ACCENT));
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {
-                        if ui.add_enabled(installed && !on, egui::Button::new("Connect")).clicked() {
+                        if act(ui, installed && !on, "Connect", 12.0).clicked() {
                             let _ = tx.send(Cmd::Warp("connect"));
                         }
-                        if ui.add_enabled(installed && on, egui::Button::new("Disconnect")).clicked() {
+                        if act(ui, installed && on, "Disconnect", 12.0).clicked() {
                             let _ = tx.send(Cmd::Warp("disconnect"));
                         }
-                        if ui.add_enabled(installed, egui::Button::new("Rotate IP")).clicked() {
+                        if act(ui, installed && on, "Reconnect", 12.0)
+                            .on_hover_text("drop and re-raise the tunnel, which usually hands out a new exit ip")
+                            .clicked()
+                        {
                             let _ = tx.send(Cmd::Warp("rotate"));
                         }
-                        if ui.add_enabled(installed, egui::Button::new("Refresh")).clicked() {
+                        if act(ui, installed, "Refresh", 12.0).clicked() {
                             let _ = tx.send(Cmd::Warp("status"));
+                        }
+
+                        // A proxy hop is the button that actually changes the address the
+                        // provider sees; keep it next to the raw tunnel controls.
+                        if act(ui, installed && on && !hop_busy, "New exit", 12.0).clicked() {
+                            let _ = tx.send(Cmd::Hop);
                         }
                     });
                     if !step.is_empty() {
@@ -3062,5 +3400,17 @@ fn main() {
             });
         }
         gui::run();
+        if !busy {
+            // The window held the only copy of the proxy. Closing it must not stop serving
+            // clients, so hand the port to a detached headless copy once this process is gone.
+            use std::os::windows::process::CommandExt;
+            if let Ok(exe) = std::env::current_exe() {
+                let exe = format!("\"{}\"", exe.to_string_lossy());
+                let _ = std::process::Command::new("cmd")
+                    .args(["/c", "timeout", "/t", "2", "/nobreak", ">nul", "&", "start", "", &exe, "--headless"])
+                    .creation_flags(0x0800_0000)
+                    .spawn();
+            }
+        }
     }
 }

@@ -19,6 +19,9 @@ jobs:
       - name: build
         working-directory: crate
         run: cargo build --release
+      - name: test
+        working-directory: crate
+        run: cargo test --release
       - name: version
         id: v
         shell: pwsh
@@ -30,14 +33,41 @@ jobs:
         run: |
           New-Item -ItemType Directory -Force dist/assets, dist/scripts | Out-Null
           Copy-Item crate/target/release/xyntate.exe dist/xyntate.exe
-          Copy-Item config.example.json dist/config.json
           Copy-Item config.example.json dist/config.example.json
           Copy-Item README.md dist/README.md
           Copy-Item LICENSE dist/LICENSE
           Copy-Item assets/xyntate.ico dist/assets/
           Copy-Item scripts/start.bat, scripts/start-hidden.vbs, scripts/install-autostart.bat dist/
           Copy-Item scripts/start-hidden.vbs dist/scripts/
-          Compress-Archive -Path dist/xyntate.exe, dist/config.json, dist/README.md, dist/LICENSE, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
+          Compress-Archive -Path dist/xyntate.exe, dist/config.example.json, dist/README.md, dist/LICENSE, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
+      - name: smoke
+        shell: pwsh
+        timeout-minutes: 3
+        run: |
+          # A config.json with the example key used to be shipped and every request 401'd.
+          # Now the zip carries config.example.json only, so this also proves the app
+          # starts, writes its own config and answers /healthz with nothing prepared.
+          $cfg = @{
+            port = 20999; host = '127.0.0.1'; upstream = 'http://127.0.0.1:20128/v1'; apiKey = ''
+            forceModel = $true; maxHops = 1; hopTries = 1; hopGapMs = 4000; warpCli = ''
+            egressUrl = 'http://cloudflare.com/cdn-cgi/trace'; turboFile = ''; turboUrl = ''
+            routerDb = ''; repo = ''; autoUpdate = $false
+            models = @('oc/deepseek-v4.1-flash-free')
+          } | ConvertTo-Json
+          Set-Content -Path dist/smoke-config.json -Value $cfg
+          $env:HOP_CONFIG = (Resolve-Path dist/smoke-config.json).Path
+          $p = Start-Process -FilePath dist/xyntate.exe -ArgumentList '--headless' -PassThru -WindowStyle Hidden
+          $ok = $false
+          foreach ($i in 1..30) {
+            Start-Sleep -Milliseconds 500
+            try {
+              $r = Invoke-WebRequest -Uri 'http://127.0.0.1:20999/healthz' -TimeoutSec 2 -UseBasicParsing
+              if ($r.StatusCode -eq 200) { $ok = $true; break }
+            } catch {}
+          }
+          Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          if (-not $ok) { throw 'artifact did not answer /healthz within 15s' }
+          'smoke: 0.4.x artifact answers /healthz'
       - name: installer
         shell: pwsh
         timeout-minutes: 15

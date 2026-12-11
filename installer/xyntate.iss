@@ -19,12 +19,13 @@ AppPublisher=xyntate
 AppPublisherURL=https://github.com/Seeyaa77/xyntate
 AppSupportURL=https://github.com/Seeyaa77/xyntate/issues
 AppUpdatesURL=https://github.com/Seeyaa77/xyntate/releases
-DefaultDirName={autopf}\xyntate
+; Per-user, writable: the proxy, the updater and the stats all write next to the exe.
+DefaultDirName={localappdata}\Programs\xyntate
 DefaultGroupName=xyntate
 DisableProgramGroupPage=yes
-; Per-user by default: no admin prompt. /ALLUSERS still works if someone wants it machine-wide.
+; No admin prompt, and no all-users mode: an elevated install into Program Files leaves a copy
+; the user cannot write, which kills the log, the usage stats and the self-update.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#Stage}
 OutputBaseFilename=xyntate-setup-{#MyVersion}
 SetupIconFile={#Stage}\assets\xyntate.ico
