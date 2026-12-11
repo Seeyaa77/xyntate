@@ -163,11 +163,15 @@ fn save_config(cfg: &Config, path: &str) {
     }
 }
 
+/// The file `load_config` reads and every later rewrite goes back to.
+fn config_path() -> String {
+    std::env::var("HOP_CONFIG").unwrap_or_else(|_| base_dir().join("config.json").to_string_lossy().to_string())
+}
+
 /// A missing or broken config used to panic here, which on a window app means: no window,
 /// no console, no message. Start on defaults, write the file so it can be edited, and say so.
 fn load_config() -> Config {
-    let path = std::env::var("HOP_CONFIG")
-        .unwrap_or_else(|_| base_dir().join("config.json").to_string_lossy().to_string());
+    let path = config_path();
     // The installer ships a config.json next to the exe; when runtime files live elsewhere, take
     // that file once so an installed build keeps the pool and port it was packaged with.
     if !std::path::Path::new(&path).exists() {
@@ -1375,7 +1379,10 @@ fn swap_exe(app: &App) -> Result<String, String> {
         return Err(format!("rename new: {e}"));
     }
     app.log(&format!("UPDATE {tag} installed, restarting"));
-    let cmd = format!("ping -n 3 127.0.0.1 >nul & start \"\" \"{}\" --headless", exe.display());
+    // WHY: this always passed --headless, so updating from the window closed it for good.
+    // The new image starts the way the old one did.
+    let args = if headless() { " --headless" } else { "" };
+    let cmd = format!("ping -n 3 127.0.0.1 >nul & start \"\" \"{}\"{}", exe.display(), args);
     let _ = std::process::Command::new("cmd.exe")
         .args(["/c", &cmd])
         .creation_flags(0x0800_0000)
@@ -1386,40 +1393,43 @@ fn swap_exe(app: &App) -> Result<String, String> {
     Ok(format!("{tag} installed"))
 }
 
-async fn api_update(State(app): State<Arc<App>>) -> Response {
-    if !app.update.lock().unwrap().state.is_empty() {
-        let state = app.update.lock().unwrap().state.clone();
-        return Json(json!({ "ok": true, "state": state })).into_response();
-    }
-    // Every press re-reads the release first: the cached answer can be half an hour old, and
-    // the button must never refuse an update that exists.
+fn headless() -> bool {
+    std::env::args().any(|a| a == "--headless")
+}
+
+/// Re-reads the release page and stores what it found. Blocking, so callers put it on a
+/// blocking task. Returns the tag and whether it is newer than this build.
+fn refresh_release(app: &App) -> Result<(String, bool), String> {
     let repo = app.cfg.repo.trim().to_string();
-    let check = tokio::task::spawn_blocking(move || latest_release(&repo)).await.unwrap_or_else(|e| Err(format!("{e}")));
-    match check {
+    let res = latest_release(&repo);
+    match res {
         Ok((tag, url, size)) => {
-            let mut u = app.update.lock().unwrap();
-            u.latest = tag;
-            u.url = url;
-            u.size = size;
-            u.checked = now();
-            u.error = String::new();
+            {
+                let mut u = app.update.lock().unwrap();
+                u.latest = tag.clone();
+                u.url = url;
+                u.size = size;
+                u.checked = now();
+                u.error = String::new();
+            }
+            save_update(app);
+            let newer = is_newer(&tag, env!("CARGO_PKG_VERSION"));
+            Ok((tag, newer))
         }
         Err(e) => {
-            let mut u = app.update.lock().unwrap();
-            u.error = e.clone();
-            drop(u);
-            return Json(json!({ "ok": false, "step": format!("check failed: {e}") })).into_response();
+            // The last known release and its timestamp stay: only the error changes, so the
+            // header can show "check failed" over the version it already knows.
+            {
+                let mut u = app.update.lock().unwrap();
+                u.error = e.clone();
+            }
+            save_update(app);
+            Err(e)
         }
     }
-    {
-        save_update(&app);
-        let u = app.update.lock().unwrap();
-        // The button must not reinstall the build that is already running.
-        if !is_newer(&u.latest, env!("CARGO_PKG_VERSION")) {
-            let step = format!("up to date with {}", u.latest);
-            return Json(json!({ "ok": true, "step": step })).into_response();
-        }
-    }
+}
+
+fn start_install(app: &Arc<App>) {
     app.update.lock().unwrap().state = "downloading".into();
     let app2 = app.clone();
     tokio::spawn(async move {
@@ -1753,6 +1763,15 @@ async fn serve() {
             app.log(&format!("ROUTER 9router at {found}"));
             if found != configured {
                 app.log(&format!("ROUTER config says {configured}, using what answered"));
+                // Write the port that answered back into config.json, so the next boot starts
+                // there and the file names what is really in use. HOP_UPSTREAM is a one-run
+                // override, never a reason to rewrite the file.
+                if std::env::var("HOP_UPSTREAM").is_err() {
+                    let mut next = app.cfg.clone();
+                    next.upstream = found.clone();
+                    save_config(&next, &config_path());
+                    app.log(&format!("ROUTER saved {found} to {}", config_path()));
+                }
             }
         }
         None => app.log(&format!("ROUTER no 9router answered; using {}", app.router.url())),
