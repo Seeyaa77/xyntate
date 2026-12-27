@@ -51,7 +51,11 @@ pub fn expand(p: &str) -> String {
                 }
                 rest = &after[close + 1..];
             }
-            None => break,
+            None => {
+                // No closing `%`: keep the remainder verbatim, once, and stop.
+                out.push_str(&rest[open..]);
+                return out;
+            }
         }
     }
     out.push_str(rest);
@@ -231,6 +235,12 @@ mod tests {
     #[test]
     fn keeps_unknown_variables_visible() {
         assert_eq!(expand("%NOT_A_REAL_VAR%/x"), "%NOT_A_REAL_VAR%/x");
+    }
+
+    #[test]
+    fn unclosed_percent_is_not_duplicated() {
+        assert_eq!(expand("abc%NOT_CLOSED"), "abc%NOT_CLOSED");
+        assert_eq!(expand("C:/a%/b"), "C:/a%/b");
     }
 
     #[test]

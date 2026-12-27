@@ -30,6 +30,11 @@ already running.
 
 Point your client at `http://127.0.0.1:20129/v1` with your 9router api key.
 
+Chat bodies up to 64 MB are accepted (axum's default was 2 MB, which rejected long chats).
+The control API (`/api/*`) only answers a request whose Host is loopback (or the configured
+`host`) and that carries no Origin and no cross-site `Sec-Fetch-Site`, so a web page you visit
+cannot rotate the exit, start an update or install WARP.
+
 ## How a limit is handled
 
 1. The reply is classified. 429/402 or rate-limit/quota text = limit. "not licensed",
@@ -80,6 +85,12 @@ With `autoUpdate` on (the default) it installs by itself, but only when no reque
 through for two minutes — a swap never lands in the middle of a stream. Downloads go through
 `curl.exe`, so the binary still needs no TLS stack. The replaced build is left beside it as
 `xyntate.old.exe`; the next start removes nothing, so that file is yours to delete.
+
+A download is only installed when its sha256 matches what the release publishes: the
+`xyntate.exe.sha256` asset (no API quota, shipped by the release workflow) or, if that asset
+is absent, the `digest` GitHub records on the release asset. No digest, no update — the
+release is refused and the error is logged. A repo compromise can still replace exe and
+checksum together; signing releases needs a key held off the CI machine.
 
 ## Window
 

@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
-use axum::http::{header, StatusCode};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -763,9 +763,11 @@ async fn warp_cli(app: &App, args: &[&str]) -> String {
 
 /// The free limit is counted per /64, so the exit is more than its address: keep the whole
 /// trace reply (block, country, colo, warp flag) for the window.
-async fn egress_ip(app: &App) -> String {
+/// Reads the exit without committing it, so a rotation can inspect an exit before it
+/// replaces the one in use. Returns (ip, warp_on).
+async fn probe_egress(app: &App) -> (String, bool) {
     let Ok(r) = app.http.get(&app.cfg.egress_url).timeout(Duration::from_secs(8)).send().await else {
-        return app.egress.lock().unwrap().clone();
+        return (String::new(), false);
     };
     let body = r.text().await.unwrap_or_default();
     let mut ip = String::new();
@@ -782,9 +784,6 @@ async fn egress_ip(app: &App) -> String {
             _ => {}
         }
     }
-    if !ip.is_empty() {
-        *app.egress.lock().unwrap() = ip.clone();
-    }
     *app.trace.lock().unwrap() = json!({
         "ip": ip,
         "block": block_key(&ip),
@@ -793,6 +792,16 @@ async fn egress_ip(app: &App) -> String {
         "warp": warp_flag,
         "at": now(),
     });
+    let on = warp_flag.eq_ignore_ascii_case("on") || warp_flag.eq_ignore_ascii_case("plus");
+    (ip, on)
+}
+
+async fn egress_ip(app: &App) -> String {
+    let (ip, _) = probe_egress(app).await;
+    if ip.is_empty() {
+        return app.egress.lock().unwrap().clone();
+    }
+    *app.egress.lock().unwrap() = ip.clone();
     ip
 }
 
@@ -811,6 +820,21 @@ fn local_ip() -> String {
 async fn refresh_warp(app: &App) {
     let st = warp_cli(app, &["status"]).await;
     *app.warp.lock().unwrap() = st.lines().next().unwrap_or("unknown").to_string();
+}
+
+/// True only when warp-cli reports an active connection.
+/// `"Status update: Disconnected"` contains the substring `"connected"`, so a naive
+/// `.contains("connected")` treats a disconnected client as connected.
+fn warp_is_connected(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    if low.contains("disconnected") || low.contains("connecting") {
+        return false;
+    }
+    low.contains("status update: connected")
+        || low.lines().any(|l| {
+            let t = l.trim();
+            t == "connected" || t.ends_with(": connected")
+        })
 }
 
 async fn hop(app: &App, reason: &str) -> bool {
@@ -845,22 +869,24 @@ async fn hop(app: &App, reason: &str) -> bool {
 }
 
 async fn hop_run(app: &App, reason: &str) -> bool {
-    // The gap spaces out automatic hops; a manual click should act now.
-    let wait = if reason == "manual" { 0 } else { app.gap_wait_ms() };
-    if wait > 0 {
-        app.hop_step(&format!("waiting {}s for the hop gap", wait.div_ceil(1000)));
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-    }
-
     let before = {
         let cur = app.egress.lock().unwrap().clone();
         if cur.is_empty() { egress_ip(app).await } else { cur }
     };
+    // Only pace automatic hops when the current IP wasn't just burned by a real 429;
+    // waiting several seconds while holding a known-dead IP just stalls the user.
+    let wait = if reason == "manual" || app.burned(&before) { 0 } else { app.gap_wait_ms() };
+    if wait > 0 {
+        app.hop_step(&format!("waiting {}s for the hop gap", wait.div_ceil(1000)));
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
     // Cloudflare hands out a /64 that is often already spent for today, and the free limit is
     // per /64. A rotation onto a spent block looks exactly like a rotation that did nothing, so
     // keep rotating until the block is new *and* unknown to both our own ledger and Turbo.
     let tries = app.cfg.hop_tries.max(1);
     let mut from = before.clone();
+    let mut tried: HashSet<String> = HashSet::new();
+    tried.insert(block_key(&before));
     for round in 1..=tries {
         let tag = if round > 1 { format!(" ({round}/{tries})") } else { String::new() };
         app.hop_step(&format!("rotating from {from}{tag}"));
@@ -868,20 +894,26 @@ async fn hop_run(app: &App, reason: &str) -> bool {
         warp_cli(app, &["tunnel", "rotate-keys"]).await;
         warp_cli(app, &["tunnel", "endpoint", "reset"]).await;
         warp_cli(app, &["disconnect"]).await;
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
         warp_cli(app, &["connect"]).await;
 
         let mut landed = String::new();
-        for i in 1..=12 {
-            // Step text only: twelve log lines per rotation buried the ones that matter.
-            app.hop.lock().unwrap().step = format!("waiting for a new ip ({i}/12)");
-            tokio::time::sleep(Duration::from_millis(1500)).await;
+        for i in 1..=28 {
+            // Step text only: polling at 500ms detects a fresh WARP IP ~3x faster.
+            app.hop.lock().unwrap().step = format!("waiting for a new ip ({i}/28)");
+            tokio::time::sleep(Duration::from_millis(500)).await;
             let st = warp_cli(app, &["status"]).await;
-            if !st.to_ascii_lowercase().contains("connected") {
+            if !warp_is_connected(&st) {
                 continue;
             }
-            let ip = egress_ip(app).await;
-            if ip.is_empty() || same_block(&ip, &from) {
+            // Probe only: the exit is committed once it is accepted below, so a slow
+            // Windows route switch can never write the raw ISP address into app.egress.
+            let (ip, warp_on) = probe_egress(app).await;
+            if ip.is_empty() || !warp_on {
+                continue;
+            }
+            let blk = block_key(&ip);
+            if same_block(&ip, &from) || same_block(&ip, &before) || tried.contains(&blk) {
                 continue;
             }
             landed = ip;
@@ -893,6 +925,7 @@ async fn hop_run(app: &App, reason: &str) -> bool {
             continue;
         }
 
+        tried.insert(block_key(&landed));
         *app.egress.lock().unwrap() = landed.clone();
         if app.burned(&landed) {
             app.log(&format!("HOP skipping burned {} ({round}/{tries})", block_key(&landed)));
@@ -1009,7 +1042,23 @@ fn router_usage(path: &str) -> Value {
 
 // ---------------------------------------------------------------- handlers
 
-async fn state(State(app): State<Arc<App>>) -> Response {
+/// The window talks to the proxy over reqwest: no Origin, no Sec-Fetch-Site, loopback Host.
+/// A web page off the machine sends an Origin (or Sec-Fetch-Site: cross-site) and a foreign
+/// Host on rebinding, so it is refused on every control endpoint.
+fn local_only(headers: &HeaderMap, cfg_host: &str) -> bool {
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
+    let is_loop = |h: &str| h == "127.0.0.1" || h.starts_with("127.0.0.1:") || h == "localhost" || h.starts_with("localhost:") || h == "[::1]" || h.starts_with("[::1]:");
+    let host_ok = is_loop(&host) || (!cfg_host.is_empty() && (host == cfg_host.to_ascii_lowercase() || host.starts_with(&format!("{}:", cfg_host.to_ascii_lowercase()))));
+    if !host_ok || headers.contains_key(header::ORIGIN) {
+        return false;
+    }
+    matches!(headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()), None | Some("none") | Some("same-origin"))
+}
+
+async fn state(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !local_only(&headers, &app.cfg.host) {
+        return err_json(403, "control API is local only", json!({}));
+    }
     let st = app.stats.lock().unwrap().clone();
     let events: Vec<Event> = app.events.lock().unwrap().iter().rev().take(80).cloned().collect();
     let egress = app.egress.lock().unwrap().clone();
@@ -1065,7 +1114,10 @@ async fn state(State(app): State<Arc<App>>) -> Response {
     .into_response()
 }
 
-async fn api_hop(State(app): State<Arc<App>>) -> Response {
+async fn api_hop(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !local_only(&headers, &app.cfg.host) {
+        return err_json(403, "control API is local only", json!({}));
+    }
     let ok = hop(&app, "manual").await;
     let (last_hop, egress) = app.summary();
     let hop = app.hop.lock().unwrap().clone();
@@ -1073,7 +1125,10 @@ async fn api_hop(State(app): State<Arc<App>>) -> Response {
 }
 
 /// Cloudflare controls for the window: connect, disconnect, install, status.
-async fn api_warp(State(app): State<Arc<App>>, body: Bytes) -> Response {
+async fn api_warp(State(app): State<Arc<App>>, headers: HeaderMap, body: Bytes) -> Response {
+    if !local_only(&headers, &app.cfg.host) {
+        return err_json(403, "control API is local only", json!({}));
+    }
     let req: Value = serde_json::from_slice(&body).unwrap_or(json!({}));
     let action = req.get("action").and_then(Value::as_str).unwrap_or("status").to_string();
 
@@ -1209,6 +1264,73 @@ fn asset_size(url: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// Expected sha256 of the published exe: the `xyntate.exe.sha256` asset when the release
+/// ships one (no API quota), otherwise the `digest` GitHub records on the release asset.
+fn release_sha256(repo: &str, tag: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let url = format!("https://github.com/{repo}/releases/download/{tag}/xyntate.exe.sha256");
+    if let Ok(out) = std::process::Command::new("curl.exe")
+        .args(["-sS", "-L", "--max-time", "20", "-A", "xyntate"])
+        .arg(&url)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_ascii_lowercase();
+            if text.len() == 64 && text.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(text);
+            }
+        }
+    }
+    api_sha256(repo, tag)
+}
+
+/// The sha256 GitHub records for the release asset (`digest` field, anonymous API).
+fn api_sha256(repo: &str, tag: &str) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
+    let url = format!("https://api.github.com/repos/{repo}/releases/tags/{tag}");
+    let out = std::process::Command::new("curl.exe")
+        .args(["-sS", "--max-time", "20", "-H", "Accept: application/vnd.github+json", "-A", "xyntate"])
+        .arg(&url)
+        .creation_flags(0x0800_0000)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("curl: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("curl exit {}", out.status.code().unwrap_or(-1)));
+    }
+    let v: Value = serde_json::from_slice(&out.stdout).map_err(|e| format!("bad json: {e}"))?;
+    if let Some(m) = v.get("message").and_then(Value::as_str) {
+        return Err(m.to_string());
+    }
+    let asset = v
+        .get("assets")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().find(|x| x.get("name").and_then(Value::as_str) == Some("xyntate.exe")));
+    let digest = asset.and_then(|a| a.get("digest")).and_then(Value::as_str).unwrap_or("");
+    match digest.strip_prefix("sha256:") {
+        Some(hex) if hex.len() == 64 => Ok(hex.to_ascii_lowercase()),
+        _ => Err("release asset carries no sha256 digest".into()),
+    }
+}
+
+fn file_sha256(path: &std::path::Path) -> Result<String, String> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut h = sha2::Sha256::new();
+    let mut buf = [0u8; 1 << 16];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
 /// Newest published release, read through curl.exe (this binary has no TLS stack).
 /// Returns (tag, exe url, exe size in bytes).
 fn latest_release(repo: &str) -> Result<(String, String, u64), String> {
@@ -1273,6 +1395,16 @@ fn is_newer(remote: &str, local: &str) -> bool {
 #[cfg(test)]
 mod newer {
     use super::is_newer;
+    #[test]
+    fn sha256_of_a_known_file() {
+        let p = std::env::temp_dir().join("xyntate-sha-test.txt");
+        std::fs::write(&p, b"abc").unwrap();
+        let got = super::file_sha256(&p).unwrap();
+        let _ = std::fs::remove_file(&p);
+        // sha256("abc")
+        assert_eq!(got, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
     #[test]
     fn only_strictly_higher_counts() {
         assert!(is_newer("v0.2.0", "0.1.3"));
@@ -1370,6 +1502,22 @@ fn swap_exe(app: &App) -> Result<String, String> {
             String::from_utf8_lossy(&dl.stderr).chars().take(90).collect::<String>()
         ));
     }
+    // Refuse to run bytes that do not match the digest GitHub publishes for the asset.
+    // Fail closed: no digest, no update.
+    let repo = app.cfg.repo.trim().to_string();
+    let sha = if repo.is_empty() {
+        Err("repo is empty, cannot verify".to_string())
+    } else {
+        release_sha256(&repo, &tag)
+    };
+    let check = sha.and_then(|want_sha| {
+        let got = file_sha256(&new)?;
+        if got == want_sha { Ok(()) } else { Err(format!("sha256 mismatch: expected {want_sha}, got {got}")) }
+    });
+    if let Err(e) = check {
+        let _ = std::fs::remove_file(&new);
+        return Err(format!("cannot verify download: {e}"));
+    }
     app.update.lock().unwrap().state = "installing".into();
     let old = exe.with_file_name("xyntate.old.exe");
     let _ = std::fs::remove_file(&old);
@@ -1397,58 +1545,34 @@ fn headless() -> bool {
     std::env::args().any(|a| a == "--headless")
 }
 
-/// Re-reads the release page and stores what it found. Blocking, so callers put it on a
-/// blocking task. Returns the tag and whether it is newer than this build.
-fn refresh_release(app: &App) -> Result<(String, bool), String> {
-    let repo = app.cfg.repo.trim().to_string();
-    let res = latest_release(&repo);
-    match res {
-        Ok((tag, url, size)) => {
-            {
-                let mut u = app.update.lock().unwrap();
-                u.latest = tag.clone();
-                u.url = url;
-                u.size = size;
-                u.checked = now();
-                u.error = String::new();
-            }
-            save_update(app);
-            let newer = is_newer(&tag, env!("CARGO_PKG_VERSION"));
-            Ok((tag, newer))
-        }
-        Err(e) => {
-            // The last known release and its timestamp stay: only the error changes, so the
-            // header can show "check failed" over the version it already knows.
-            {
-                let mut u = app.update.lock().unwrap();
-                u.error = e.clone();
-            }
-            save_update(app);
-            Err(e)
-        }
-    }
-}
-
-fn start_install(app: &Arc<App>) {
+fn start_install(app: &Arc<App>) -> Response {
     app.update.lock().unwrap().state = "downloading".into();
     let app2 = app.clone();
     tokio::spawn(async move {
-        let res = tokio::task::spawn_blocking(move || swap_exe(&app2)).await.unwrap_or_else(|e| Err(format!("{e}")));
+        let app_for_swap = app2.clone();
+        let res = tokio::task::spawn_blocking(move || swap_exe(&app_for_swap)).await.unwrap_or_else(|e| Err(format!("{e}")));
         match res {
             Ok(msg) => {
-                app.log(&format!("UPDATE {msg}"));
+                app2.log(&format!("UPDATE {msg}"));
                 tokio::time::sleep(Duration::from_millis(400)).await;
                 std::process::exit(0);
             }
             Err(e) => {
-                app.log(&format!("UPDATE failed: {e}"));
-                let mut u = app.update.lock().unwrap();
+                app2.log(&format!("UPDATE failed: {e}"));
+                let mut u = app2.update.lock().unwrap();
                 u.state = String::new();
                 u.error = e;
             }
         }
     });
     Json(json!({ "ok": true, "step": "downloading" })).into_response()
+}
+
+async fn api_update(State(app): State<Arc<App>>, headers: HeaderMap) -> Response {
+    if !local_only(&headers, &app.cfg.host) {
+        return err_json(403, "control API is local only", json!({}));
+    }
+    start_install(&app)
 }
 
 /// Looks for a newer release on boot and every half hour. Installs it only when the proxy
@@ -1854,7 +1978,8 @@ async fn serve() {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 tick += 1;
                 app.persist();
-                if tick % 3 == 0 {
+                let hopping = app.hop.lock().unwrap().running;
+                if tick % 3 == 0 && !hopping {
                     let ip = egress_ip(&app).await;
                     if !ip.is_empty() {
                         *app.egress.lock().unwrap() = ip;
@@ -1878,6 +2003,8 @@ async fn serve() {
         .route("/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/chat/completions", post(chat))
+        // Long chats with tool output can pass axum's 2 MB default; give them headroom.
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(app.clone());
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -2473,14 +2600,14 @@ mod gui {
                     dot(ui, if stale { LIMIT } else if state.is_some() { OK } else { FAIL }, time);
                     ui.label(RichText::new("xyntate").size(18.0).strong().color(TEXT));
                     if !narrow {
-                        ui.label(RichText::new("failover proxy").size(10.5).color(MUTE));
+                        ui.label(RichText::new("auto failover").size(10.5).color(MUTE));
                     }
                     ui.add_space(if narrow { 8.0 } else { 18.0 });
                     for (i, (tab, name)) in [
-                        (Tab::Live, "Live"),
+                        (Tab::Live, "Overview"),
                         (Tab::Usage, "Usage"),
                         (Tab::Ip, "IP"),
-                        (Tab::Warp, "Cloudflare"),
+                        (Tab::Warp, "WARP"),
                     ]
                     .into_iter()
                     .enumerate()
@@ -2511,7 +2638,7 @@ mod gui {
                         ui.add_space(12.0);
                         version_chip(ui, &update, &ver, &tx);
                         ui.add_space(6.0);
-                        let label = if hop_running { format!("Rotating  {}s", hop_elapsed) } else { "New exit".to_string() };
+                        let label = if hop_running { format!("Changing  {}s", hop_elapsed) } else { "Change IP".to_string() };
                         let btn = egui::Button::new(
                             RichText::new(label).size(12.5).strong().color(if hop_running { DISABLED } else { BG }),
                         )
@@ -2583,7 +2710,7 @@ mod gui {
             egui::Panel::top("bar").exact_size(32.0).show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(12.0);
-                    ui.label(RichText::new("client").size(10.0).color(MUTE));
+                    ui.label(RichText::new("API URL").size(10.0).color(MUTE));
                     ui.label(RichText::new(self.endpoint.clone()).monospace().size(11.5).color(ACCENT));
                     copy_chip(ui, &self.endpoint, "copy", "endpoint", &mut self.copied);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2593,9 +2720,9 @@ mod gui {
                             ui.label(RichText::new(format!("{}  {}s", short(step, 26), hop_elapsed)).size(11.0).color(LIMIT));
                             pulse(ui, LIMIT, 110.0, time);
                         } else if let Some(v) = state.as_ref() {
-                            let warp = v.get("warp").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-                            let on = warp.contains("connected");
-                            pill(ui, if on { "warp on" } else { "warp off" }, if on { OK } else { FAIL });
+                            let warp = v.get("warp").and_then(Value::as_str).unwrap_or("");
+                            let on = crate::warp_is_connected(warp);
+                            pill(ui, if on { "WARP ON" } else { "WARP OFF" }, if on { OK } else { FAIL });
                             let ip = v.get("egress").and_then(Value::as_str).unwrap_or("");
                             if !ip.is_empty() {
                                 ui.label(RichText::new(ip).monospace().size(11.5).color(ACCENT));
@@ -2623,9 +2750,9 @@ mod gui {
                     let h = ctx.animate_value_with_time(egui::Id::unique("n_hop"), num(&st, "hops") as f32, 0.4);
                     let pin = ctx.animate_value_with_time(egui::Id::unique("n_in"), num(&st, "prompt") as f32, 0.4);
                     let pout = ctx.animate_value_with_time(egui::Id::unique("n_out"), num(&st, "completion") as f32, 0.4);
-                    stat_card(ui, w, "requests", human(r as f64), TEXT, &format!("{:.0}% answered", rate));
-                    stat_card(ui, w, "limits dodged", human(l as f64), LIMIT, "switched model, retried");
-                    stat_card(ui, w, "ip hops", human(h as f64), ACCENT, "cloudflare warp");
+                    stat_card(ui, w, "requests", human(r as f64), TEXT, &format!("{:.0}% ok", rate));
+                    stat_card(ui, w, "limits bypassed", human(l as f64), LIMIT, "auto retried");
+                    stat_card(ui, w, "ip changes", human(h as f64), ACCENT, "via WARP");
                     stat_card(ui, w, "tokens", format!("{} → {}", human(pin as f64), human(pout as f64)), OK, "in → out");
                 });
                 ui.add_space(12.0);
@@ -2635,7 +2762,7 @@ mod gui {
                 ui.add_space(2.0);
                 ui.horizontal(|ui| {
                     ui.add_space(12.0);
-                    ui.label(RichText::new("127.0.0.1:20129").monospace().size(10.5).color(MUTE));
+                    ui.label(RichText::new(self.endpoint.trim_start_matches("http://").to_string()).monospace().size(10.5).color(MUTE));
                     ui.label(RichText::new("·").size(10.5).color(MUTE));
                     ui.label(RichText::new(format!("pool {} models", state.as_ref().and_then(|v| v.get("pool")).and_then(Value::as_array).map(|a| a.len()).unwrap_or(0))).size(10.5).color(MUTE));
                     ui.label(RichText::new("·").size(10.5).color(MUTE));
@@ -2675,12 +2802,12 @@ mod gui {
                 }
                 Tab::Ip => {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        ip_page(ui, &state, &tx, &warp_step, time, &mut self.copied);
+                        ip_page(ui, &state, &tx, &warp_step, time, &mut self.copied, &self.endpoint);
                     });
                 }
                 Tab::Warp => {
                     egui::CentralPanel::default().show(ui, |ui| {
-                        warp(ui, &state, &tx, &warp_step, time);
+                        warp(ui, &state, &tx, &warp_step, time, &self.endpoint);
                     });
                 }
             }
@@ -3078,12 +3205,12 @@ mod gui {
 
     /// Where we leave from, and where we have been: the exit ip, the /64 the free limit is
     /// counted against, and every previous exit with what it cost.
-    fn ip_page(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32, copied: &mut Option<(String, f64)>) {
+    fn ip_page(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32, copied: &mut Option<(String, f64)>, endpoint: &str) {
         let Some(v) = state else {
             ui.add_space(12.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("proxy offline — nothing answers on :20129").size(13.0).color(FAIL));
+                ui.label(RichText::new(format!("proxy offline — nothing answers on {endpoint}")).size(13.0).color(FAIL));
             });
             return;
         };
@@ -3095,7 +3222,7 @@ mod gui {
         let seen = trace.get("at").and_then(Value::as_i64).unwrap_or(0);
         let local = v.get("localIp").and_then(Value::as_str).unwrap_or("").to_string();
         let warp = v.get("warp").and_then(Value::as_str).unwrap_or("unknown").to_string();
-        let on = warp.to_ascii_lowercase().contains("connected");
+        let on = crate::warp_is_connected(&warp);
         let installed = v.get("warpInstalled").and_then(Value::as_bool).unwrap_or(false);
         let hop = v.get("hop").cloned().unwrap_or(Value::Null);
         let busy = hop.get("running").and_then(Value::as_bool).unwrap_or(false);
@@ -3231,12 +3358,12 @@ mod gui {
         });
     }
 
-    fn warp(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32) {
+    fn warp(ui: &mut egui::Ui, state: &Option<Value>, tx: &Sender<Cmd>, step: &str, time: f32, endpoint: &str) {
         let Some(v) = state else {
-            ui.add_space(12.0);
+            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.add_space(12.0);
-                ui.label(RichText::new("proxy offline — start it from the header").size(13.0).color(FAIL));
+                ui.label(RichText::new(format!("proxy offline — start it from the header ({endpoint})")).size(13.0).color(FAIL));
             });
             return;
         };
@@ -3247,7 +3374,7 @@ mod gui {
         let job = v.get("warpJob").cloned().unwrap_or(Value::Null);
         let installing = job.get("running").and_then(Value::as_bool).unwrap_or(false);
         let job_step = job.get("step").and_then(Value::as_str).unwrap_or("");
-        let on = status.to_ascii_lowercase().contains("connected");
+        let on = crate::warp_is_connected(&status);
         let hop_busy = v.get("hop").and_then(|h| h.get("running")).and_then(Value::as_bool).unwrap_or(false);
 
         ui.add_space(10.0);
