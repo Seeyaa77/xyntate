@@ -40,6 +40,8 @@ jobs:
           Copy-Item scripts/start.bat, scripts/start-hidden.vbs, scripts/install-autostart.bat dist/
           Copy-Item scripts/start-hidden.vbs dist/scripts/
           Compress-Archive -Path dist/xyntate.exe, dist/config.example.json, dist/README.md, dist/LICENSE, dist/start.bat, dist/start-hidden.vbs, dist/install-autostart.bat -DestinationPath dist/xyntate-windows-x64.zip -Force
+          $h = (Get-FileHash dist/xyntate.exe -Algorithm SHA256).Hash.ToLower()
+          Set-Content -Path dist/xyntate.exe.sha256 -Value $h -NoNewline
       - name: smoke
         shell: pwsh
         timeout-minutes: 3
@@ -94,4 +96,5 @@ jobs:
             dist/xyntate-setup-*.exe
             dist/xyntate-windows-x64.zip
             dist/xyntate.exe
+            dist/xyntate.exe.sha256
           generate_release_notes: true
